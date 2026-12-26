@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+Closes several ways a run could lose or damage files.
+
+- **Changed default: existing files are no longer replaced.** A file already at
+  the destination is left alone and reported, where it used to be re-encoded
+  over. Pass `--overwrite` for the old behaviour. Before this, converting in
+  place replaced an unrelated `song.mp3` beside `song.wav` while reporting it
+  as skipped, and repeating an `--on-existing move` run replaced the moved
+  original. `--skip-existing` still works and is now the default. In the GUI, a
+  checkbox to replace existing files takes the place of the skip one.
+- **A failed or cancelled run keeps the earlier output.** Conversions and
+  copies are written under a temporary name and renamed once complete. They
+  used to be written in place, and the cleanup then deleted whatever had been
+  there.
+- **Killed runs leave nothing that looks finished.** `SIGTERM` and a closed
+  terminal now stop the running `ffmpeg` processes, clean up and exit 130 in
+  every mode, not only with `--stdin-control`. `nohup` is still respected.
+  Files truncated by a killed run of an earlier version are not detected: if
+  you suspect any, delete them or use `--overwrite`.
+- **Tags survive leaving Ogg.** `.ogg`, `.oga` and `.opus` sources lost title,
+  artist and everything else when converted to another container. AIFF outputs
+  now keep all their tags too, whatever the source.
+- **An interrupt early in a large batch stops it.** It could be ignored until
+  the whole queue had run, or hang.
+- **Files are copied or moved after the conversions, not before**, so that
+  repeating an interrupted or partly failed `--on-existing move` run converts
+  what is missing. One file that cannot be copied or moved no longer ends the
+  run.
+- **Accented names that differ only in Unicode form no longer collide.** On
+  macOS, one output or a moved original could be lost.
+- **In-place `--on-existing copy` no longer crashes** on files that are already
+  where they were going.
+- A filesystem error on one conversion is reported as that file's failure
+  instead of ending the run with a traceback.
+- The jsonl `plan` event has a new `skipped` count. The protocol version is
+  unchanged.
+
 ## v0.2.0
 
 Fixes both known issues from v0.1.0.

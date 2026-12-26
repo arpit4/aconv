@@ -79,8 +79,8 @@ def build_argv(settings):
     if settings.get('sample_rate') is not None:
         argv.extend(['--sample-rate', str(settings['sample_rate'])])
     argv.extend(['--on-existing', settings.get('on_existing') or 'skip'])
-    if settings.get('skip_existing'):
-        argv.append('--skip-existing')
+    if settings.get('overwrite'):
+        argv.append('--overwrite')
     if settings.get('dry_run'):
         argv.append('--dry-run')
     return argv
@@ -248,6 +248,7 @@ class App:
         self.failure_details = {}
         self._reset_run_state(dry_run=False)
         self.resume_pending = False
+        self.run_form = None
 
         self._build_ui()
         self._setup_ffmpeg()
@@ -316,7 +317,7 @@ class App:
         self.quality_var = tk.StringVar()
         self.sample_rate_var = tk.StringVar()
         self.workers_var = tk.StringVar()
-        self.skip_existing_var = tk.BooleanVar(value=False)
+        self.overwrite_var = tk.BooleanVar(value=False)
 
         ttk.Label(form, text='Source:').grid(row=0, column=0, sticky='w')
         ttk.Entry(form, textvariable=self.source_var, state='readonly').grid(
@@ -348,12 +349,16 @@ class App:
             ttk.Radiobutton(radios, text=label, value=value,
                             variable=self.on_existing_var).pack(side='left', padx=(0, 10))
 
+        ttk.Checkbutton(form, text='Replace files that already exist at the destination',
+                        variable=self.overwrite_var).grid(
+            row=5, column=1, columnspan=2, sticky='w', padx=6, pady=2)
+
         self.advanced_shown = False
         self.advanced_button = ttk.Button(form, text='Advanced +', command=self._toggle_advanced)
-        self.advanced_button.grid(row=5, column=0, sticky='w', pady=(8, 2))
+        self.advanced_button.grid(row=6, column=0, sticky='w', pady=(8, 2))
 
         advanced = ttk.Frame(form, padding=(16, 2, 0, 2))
-        advanced.grid(row=6, column=0, columnspan=3, sticky='ew')
+        advanced.grid(row=7, column=0, columnspan=3, sticky='ew')
         advanced.columnconfigure(1, weight=1)
         ttk.Label(advanced, text='Bitrate (e.g. 320k):').grid(row=0, column=0, sticky='w')
         self.bitrate_entry = ttk.Entry(advanced, textvariable=self.bitrate_var, width=10)
@@ -367,17 +372,18 @@ class App:
         ttk.Label(advanced, text='Workers:').grid(row=3, column=0, sticky='w')
         ttk.Spinbox(advanced, textvariable=self.workers_var, from_=1, to=64, width=8).grid(
             row=3, column=1, sticky='w', padx=6, pady=2)
-        ttk.Checkbutton(advanced, text='Skip existing outputs (resume)',
-                        variable=self.skip_existing_var).grid(
-            row=4, column=0, columnspan=2, sticky='w', pady=(4, 0))
         self.advanced_frame = advanced
         advanced.grid_remove()
 
         # -b:a and -q:a are mutually exclusive; filling one locks the other.
         self.bitrate_var.trace_add('write', self._sync_quality_lock)
         self.quality_var.trace_add('write', self._sync_quality_lock)
-        # Unticking the checkbox withdraws the resume labelling too.
-        self.skip_existing_var.trace_add('write', self._sync_resume_label)
+        # Resuming means the same run again; any other settings are a new one.
+        self.run_vars = (self.source_var, self.format_var, self.dest_var,
+                         self.on_existing_var, self.bitrate_var, self.quality_var,
+                         self.sample_rate_var, self.overwrite_var)
+        for var in self.run_vars:
+            var.trace_add('write', lambda *_: self._set_resume(False))
 
     def _build_buttons(self, outer):
         row = ttk.Frame(outer)
@@ -487,9 +493,12 @@ class App:
         else:
             self.bitrate_entry.state(['!disabled'])
 
-    def _sync_resume_label(self, *_):
-        if not self.skip_existing_var.get():
-            self.resume_pending = False
+    def _form_state(self):
+        """Everything on the form that decides what a run produces."""
+        return tuple(var.get() for var in self.run_vars)
+
+    def _set_resume(self, pending):
+        self.resume_pending = pending
         self.convert_button.configure(
             text='Convert (resume)' if self.resume_pending else 'Convert')
 
@@ -549,7 +558,7 @@ class App:
             'quality': quality,
             'sample_rate': sample_rate,
             'on_existing': self.on_existing_var.get() or 'skip',
-            'skip_existing': bool(self.skip_existing_var.get()),
+            'overwrite': bool(self.overwrite_var.get()),
             'dry_run': dry_run,
         }
 
@@ -590,7 +599,8 @@ class App:
             messagebox.showerror('aconv', str(error))
             return
 
-        resuming = self.resume_pending and settings['skip_existing'] and not dry_run
+        resuming = self.resume_pending and not dry_run
+        self.run_form = self._form_state()
         self._reset_run_state(dry_run)
         self._clear_results()
         self.tree.heading('detail', text='Destination' if dry_run else 'Problem')
@@ -772,9 +782,10 @@ class App:
 
         if returncode == 0:
             self.progress.configure(maximum=1.0, value=1.0)
+            self._set_resume(False)
             self.status_label.configure(
                 text=f"Done: {self.counts['converted']} converted, "
-                     f"{self.counts['remuxed']} remuxed.")
+                     f"{self.counts['remuxed']} remuxed.{self._skipped_note()}")
         elif self.cancel_requested or returncode == 130:
             self.status_label.configure(text='Cancelled.')
             self._prime_resume()
@@ -797,7 +808,7 @@ class App:
             self.status_label.configure(
                 text=f"Preview: {plan.get('keep', 0)} to {plan.get('on_existing', 'skip')}, "
                      f"{plan.get('convert', 0)} to convert, {plan.get('remux', 0)} to remux "
-                     f"-> {plan.get('dest', '')}")
+                     f"-> {plan.get('dest', '')}.{self._skipped_note()}")
         elif returncode == 0:
             self.status_label.configure(text='Preview finished.')
         elif self.cancel_requested or returncode == 130:
@@ -811,11 +822,18 @@ class App:
                 self._set_detail(stderr_tail)
 
     def _prime_resume(self):
-        # After a cancelled or partly failed run the finished outputs are
-        # already on disk; the next run should pick up where this one stopped.
-        self.skip_existing_var.set(True)
-        self.resume_pending = True
-        self._sync_resume_label()
+        # The finished outputs are already on disk and are left alone, so the
+        # same run again picks up where this one stopped. Not when replacing:
+        # nothing says which of the existing files this run had got to.
+        # Nor when the form was edited while the run was going.
+        finished = (self.counts['converted'] + self.counts['remuxed']
+                    + ((self.plan_info or {}).get('skipped') or 0)) > 0
+        self._set_resume(finished and not self.overwrite_var.get()
+                         and self.run_form == self._form_state())
+
+    def _skipped_note(self):
+        skipped = (self.plan_info or {}).get('skipped') or 0
+        return f" {skipped} existing file(s) left alone." if skipped else ''
 
     # ------------------------------------------------------ other actions
 

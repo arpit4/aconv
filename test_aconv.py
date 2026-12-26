@@ -338,7 +338,7 @@ class ExecuteTest(TempDirTestCase):
     def options(self, **overrides):
         base = dict(dest_dir=self.tmp / "out", target_format="mp3", extra_args=[],
                     remux_sources=set(), remux_args=[],
-                    choice='s', keep_plan=[], convert_plan=[], dry_run=False,
+                    choice='s', keep_plan=[], convert_plan=[], dry_run=False, overwrite=False,
                     workers=1, bitrate=None, quality=None, sample_rate=None,
                     progress='bar', emit=None)
         base.update(overrides)
@@ -634,6 +634,356 @@ class StreamCopyTest(TempDirTestCase):
         self.assertFalse((self.tmp / "music_flac").exists(), "dry run created the destination")
 
 
+class PartialNameTest(TempDirTestCase):
+    def test_partial_keeps_the_extension_and_stays_short(self):
+        dest = self.tmp / ("x" * 240 + ".mp3")
+        partial = aconv.partial_path(dest)
+
+        self.assertEqual(partial.suffix, ".mp3")
+        self.assertEqual(partial.parent, dest.parent)
+        self.assertLess(len(partial.name), 100)
+
+    def test_the_scan_ignores_leftovers_but_not_other_hidden_files(self):
+        aconv.partial_path(self.tmp / "song.mp3").touch()
+        (self.tmp / ".hidden.mp3").touch()
+
+        self.assertEqual(aconv.find_audio_files(self.tmp), [self.tmp / ".hidden.mp3"])
+
+
+class CopyFileTest(TempDirTestCase):
+    def test_a_failed_copy_leaves_the_destination_as_it_was(self):
+        source, dest = self.tmp / "in.mp3", self.tmp / "out.mp3"
+        source.write_bytes(b"new")
+        dest.write_bytes(b"old")
+
+        def disk_full(fsrc, fdst, length=0):
+            fdst.write(b"n")
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        real_copy = shutil.copyfileobj
+        shutil.copyfileobj = disk_full
+        self.addCleanup(setattr, shutil, "copyfileobj", real_copy)
+
+        with self.assertRaises(OSError):
+            aconv.copy_file(source, dest)
+
+        self.assertEqual(dest.read_bytes(), b"old")
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["in.mp3", "out.mp3"])
+
+
+@unittest.skipUnless(HAS_FFMPEG, "ffmpeg and ffprobe are required")
+class ExistingFilesAreSafeTest(TempDirTestCase):
+    """Nothing the user already had may be lost without --overwrite."""
+
+    def setUp(self):
+        super().setUp()
+        self.source = self.tmp / "music"
+        self.source.mkdir()
+        make_tone(self.source / "song.wav")
+        self.kept = self.source / "song.mp3"
+        self.kept.write_bytes(b"the original")
+
+    def names(self, folder):
+        return sorted(p.name for p in folder.iterdir())
+
+    def test_in_place_conversion_keeps_the_original(self):
+        for extra in ([], ["--ext", "wav"], ["--on-existing", "copy"],
+                      ["--on-existing", "move"]):
+            with self.subTest(extra=extra):
+                result = run_aconv("music", "mp3", "--dest", "music", *extra, cwd=self.tmp)
+
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.kept.read_bytes(), b"the original")
+                self.assertEqual(self.names(self.source), ["song.mp3", "song.wav"],
+                                 "a repeat added a duplicate")
+
+    def test_accents_that_look_alike_do_not_collide(self):
+        """macOS treats the composed and decomposed spellings as one name."""
+        for path in self.source.iterdir():
+            path.unlink()
+        make_tone(self.source / "cafe\u0301.wav")
+        (self.source / "caf\u00e9.mp3").write_bytes(b"the original")
+
+        result = run_aconv("music", "mp3", "--on-existing", "move", cwd=self.tmp)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        outputs = list((self.tmp / "music_mp3").iterdir())
+        self.assertEqual(len(outputs), 2)
+        self.assertIn(b"the original", [p.read_bytes() for p in outputs])
+
+    def test_a_failed_conversion_holds_back_the_move_it_depends_on(self):
+        """Or the repeat would take song.wav for the song.mp3 already there."""
+        good = (self.source / "song.wav").read_bytes()
+        (self.source / "song.wav").write_bytes(b"not audio")
+        (self.source / "other.mp3").write_bytes(b"unrelated")
+        dest = self.tmp / "music_mp3"
+
+        first = run_aconv("music", "mp3", "--on-existing", "move", cwd=self.tmp)
+        self.assertEqual(first.returncode, 1, first.stdout)
+        self.assertTrue(self.kept.exists())
+        self.assertEqual(self.names(dest), ["other.mp3"])
+
+        (self.source / "song.wav").write_bytes(good)
+        second = run_aconv("music", "mp3", "--on-existing", "move", cwd=self.tmp)
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertEqual(self.names(dest), ["other.mp3", "song.mp3", "song_wav.mp3"])
+        self.assertEqual((dest / "song.mp3").read_bytes(), b"the original")
+
+    def test_a_file_that_appears_during_the_run_is_left_alone(self):
+        dest = self.tmp / "late.mp3"
+        dest.write_bytes(b"new arrival")
+
+        error = aconv.convert_file(self.source / "song.wav", dest)
+
+        self.assertIn("appeared here during the run", error)
+        self.assertEqual(dest.read_bytes(), b"new arrival")
+        self.assertEqual(self.names(self.tmp), ["late.mp3", "music"])
+
+    def test_a_dangling_link_counts_as_existing(self):
+        dest = self.tmp / "out"
+        dest.mkdir()
+        try:
+            (dest / "song.mp3").symlink_to(self.tmp / "unmounted" / "song.mp3")
+        except OSError as exc:
+            self.skipTest(f"symlinks are not available: {exc}")
+
+        result = run_aconv("music", "mp3", "--dest", "out", cwd=self.tmp)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((dest / "song.mp3").is_symlink())
+
+    def test_one_failed_copy_does_not_stop_the_rest(self):
+        (self.source / "sub").mkdir()
+        (self.source / "sub" / "b.mp3").write_bytes(b"blocked")
+        dest = self.tmp / "out"
+        dest.mkdir()
+        (dest / "sub").write_bytes(b"a file where a folder is needed")
+
+        result = run_aconv("music", "mp3", "--dest", "out", "--on-existing", "copy",
+                           cwd=self.tmp)
+
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.names(dest), ["song.mp3", "song_wav.mp3", "sub"])
+
+    @unittest.skipUnless(hasattr(os, "chflags"), "file flags are a BSD and macOS feature")
+    def test_a_locked_file_can_be_copied(self):
+        import stat
+        copy = self.tmp / "music_mp3" / "song.mp3"
+        os.chflags(self.kept, stat.UF_IMMUTABLE)
+        self.addCleanup(lambda: copy.exists() and os.chflags(copy, 0))
+        self.addCleanup(os.chflags, self.kept, 0)
+
+        result = run_aconv("music", "mp3", "--on-existing", "copy", cwd=self.tmp)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.names(copy.parent), ["song.mp3", "song_wav.mp3"])
+
+    def test_a_single_file_does_not_replace_its_neighbour(self):
+        result = run_aconv("music/song.wav", "mp3", "--dest", "music", cwd=self.tmp)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.kept.read_bytes(), b"the original")
+        self.assertIn("song.mp3 (from song.wav)", result.stdout)
+
+    def test_repeating_a_move_keeps_the_moved_original(self):
+        for _ in range(2):
+            result = run_aconv("music", "mp3", "--on-existing", "move", cwd=self.tmp)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        dest = self.tmp / "music_mp3"
+        self.assertEqual((dest / "song.mp3").read_bytes(), b"the original")
+
+    def test_repeating_an_in_place_run_adds_nothing(self):
+        self.kept.unlink()
+        for _ in range(2):
+            result = run_aconv("music", "mp3", "--dest", "music", cwd=self.tmp)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        self.assertEqual(self.names(self.source), ["song.mp3", "song.wav"])
+
+    def test_overwrite_replaces_and_says_so(self):
+        dest = self.tmp / "out"
+        dest.mkdir()
+        (dest / "song.mp3").write_bytes(b"stale")
+
+        result = run_aconv("music", "mp3", "--dest", "out", "--overwrite", cwd=self.tmp)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("replacing 1 existing output file(s)", result.stdout)
+        self.assertEqual(probe(dest / "song.mp3", "stream=codec_name"), (0, "mp3"))
+        self.assertEqual(self.names(dest), ["song.mp3"])
+
+    def test_a_failed_overwrite_keeps_the_earlier_output(self):
+        dest = self.tmp / "out"
+        dest.mkdir()
+        (dest / "song.mp3").write_bytes(b"earlier")
+
+        result = run_aconv("music", "mp3", "--dest", "out", "--overwrite",
+                           "--bitrate", "bogus", cwd=self.tmp)
+
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual((dest / "song.mp3").read_bytes(), b"earlier")
+        self.assertEqual(self.names(dest), ["song.mp3"])
+
+    def test_overwrite_and_skip_existing_are_mutually_exclusive(self):
+        result = run_aconv("music", "mp3", "--overwrite", "--skip-existing", cwd=self.tmp)
+        self.assertEqual(result.returncode, 2)
+
+    def test_the_plan_event_counts_what_was_left_alone(self):
+        result = run_aconv("music", "mp3", "--dest", "music", "--progress", "jsonl",
+                           cwd=self.tmp)
+
+        plan = next(e for e in map(json.loads, result.stdout.splitlines())
+                    if e["event"] == "plan")
+        self.assertEqual((plan["convert"], plan["skipped"]), (0, 1))
+
+    @unittest.skipUnless(os.name == "posix", "the umask is POSIX-only")
+    def test_outputs_get_ordinary_permissions(self):
+        run_aconv("music", "mp3", "--dest", "out", cwd=self.tmp)
+        reference = self.tmp / "reference"
+        reference.touch()
+        self.assertEqual((self.tmp / "out" / "song.mp3").stat().st_mode,
+                         reference.stat().st_mode)
+
+
+@unittest.skipUnless(HAS_FFMPEG and os.name == "posix", "needs ffmpeg and POSIX signals")
+class KilledRunTest(TempDirTestCase):
+    """A run that is killed mid-encode leaves nothing that looks finished."""
+
+    def kill_mid_encode(self, *numbers, whole_group=False, ignore_hup=False, terminal=None):
+        """Signal a plain run once its encoder is writing; returns its exit code
+        and the encoder's pid."""
+        fake_bin = self.tmp / "bin"
+        fake_bin.mkdir()
+        # A stand-in encoder that writes some output and then never finishes,
+        # so that no machine is fast enough to win the race with the signal.
+        script = fake_bin / "ffmpeg"
+        script.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = -version ]; then exit 0; fi\n'
+            'for out in "$@"; do :; done\n'
+            'echo half > "$out"\n'
+            f'echo $$ > "{self.tmp}/pid.tmp"; mv "{self.tmp}/pid.tmp" "{self.tmp}/pid"\n'
+            "exec sleep 60\n")
+        script.chmod(0o755)
+        (self.tmp / "song.wav").touch()
+        env = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+        process = subprocess.Popen(
+            [sys.executable, ACONV, "song.wav", "mp3", "--dest", "out", "--progress", "none"],
+            cwd=str(self.tmp), env=env, stdin=subprocess.DEVNULL,
+            stdout=terminal or subprocess.DEVNULL, stderr=terminal or subprocess.DEVNULL,
+            start_new_session=True,
+            # Set either way: this suite may itself be running under nohup.
+            preexec_fn=lambda: signal.signal(
+                signal.SIGHUP, signal.SIG_IGN if ignore_hup else signal.SIG_DFL))
+
+        def sweep():
+            with contextlib.suppress(OSError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        self.addCleanup(sweep)
+
+        pid_file = self.tmp / "pid"
+        deadline = time.monotonic() + 30
+        while not pid_file.exists():
+            self.assertLess(time.monotonic(), deadline, "the encoder never started")
+            time.sleep(0.02)
+        encoder = int(pid_file.read_text())
+        for number in numbers:
+            (os.killpg if whole_group else os.kill)(process.pid, number)
+        if ignore_hup:
+            time.sleep(0.5)
+            return process.poll(), encoder
+        return process.wait(timeout=30), encoder
+
+    def assert_clean(self, code, encoder):
+        self.assertEqual(code, 130)
+        self.assertEqual(list((self.tmp / "out").iterdir()), [])
+        with self.assertRaises(ProcessLookupError, msg="the encoder was orphaned"):
+            os.kill(encoder, 0)
+
+    def test_sigterm_stops_the_encoder_and_cleans_up(self):
+        self.assert_clean(*self.kill_mid_encode(signal.SIGTERM))
+
+    def test_a_closed_terminal_stops_the_encoder_and_cleans_up(self):
+        self.assert_clean(*self.kill_mid_encode(signal.SIGHUP))
+
+    def test_signals_arriving_together_still_clean_up(self):
+        self.assert_clean(*self.kill_mid_encode(signal.SIGHUP, signal.SIGTERM, signal.SIGINT))
+
+    @unittest.skipIf(pty is None, "needs a pty")
+    def test_the_exit_status_survives_losing_the_terminal(self):
+        master, slave = pty.openpty()
+        closer = threading.Thread(target=self._close_when_started, args=(master,))
+        closer.start()
+        try:
+            self.assert_clean(*self.kill_mid_encode(signal.SIGHUP, terminal=slave))
+        finally:
+            os.close(slave)
+            closer.join()
+
+    def _close_when_started(self, master):
+        deadline = time.monotonic() + 30
+        while not (self.tmp / "pid.tmp").exists() and not (self.tmp / "pid").exists():
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.005)
+        os.close(master)
+
+    def test_nohup_is_respected(self):
+        code, encoder = self.kill_mid_encode(signal.SIGHUP, ignore_hup=True)
+        self.assertIsNone(code, "a run under nohup was stopped by SIGHUP")
+        os.kill(encoder, 0)
+
+    def test_sigkill_leaves_nothing_under_the_final_name(self):
+        self.kill_mid_encode(signal.SIGKILL, whole_group=True)
+        leftovers = list((self.tmp / "out").iterdir())
+        self.assertTrue(leftovers and all(aconv.is_partial(p) for p in leftovers), leftovers)
+        self.assertEqual(aconv.find_audio_files(self.tmp / "out"), [])
+
+
+@unittest.skipUnless(HAS_FFMPEG, "ffmpeg and ffprobe are required")
+class OggTagsTest(TempDirTestCase):
+    """Ogg keeps tags on the stream; every other container keeps them on the file."""
+
+    def tags(self, path):
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format_tags:stream_tags",
+             "-of", "json", str(path)], capture_output=True, text=True, check=True)
+        data = json.loads(result.stdout)
+        found = {}
+        for holder in data.get("streams", []) + [data.get("format", {})]:
+            found.update({k.lower(): v for k, v in holder.get("tags", {}).items()})
+        return found
+
+    def test_tags_survive_leaving_ogg(self):
+        source = self.tmp / "music"
+        source.mkdir()
+        for name in ("a.ogg", "b.opus", "c.oga"):
+            extra = ["-metadata", "title=Song", "-metadata", "artist=Someone"]
+            make_tone(source / name, extra=extra + (["-c:a", "flac"] if name != "b.opus" else []))
+
+        for target in ("mp3", "flac", "m4a", "wav", "aiff"):
+            result = run_aconv("music", target, cwd=self.tmp)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for output in (self.tmp / f"music_{target}").iterdir():
+                with self.subTest(output=output.name):
+                    tags = self.tags(output)
+                    self.assertEqual((tags.get("title"), tags.get("artist")),
+                                     ("Song", "Someone"))
+
+    def test_track_labels_do_not_leak_from_other_containers(self):
+        make_tone(self.tmp / "a.m4a", extra=["-metadata", "title=Song"])
+
+        result = run_aconv("a.m4a", "mp3", cwd=self.tmp)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        tags = self.tags(self.tmp / "a_mp3" / "a.mp3")
+        self.assertEqual(tags.get("title"), "Song")
+        self.assertNotIn("handler_name", tags)
+
+
 class CancelControlTest(TempDirTestCase):
     """The registry that lets a stdin-control cancel reach ffmpeg itself.
 
@@ -694,7 +1044,10 @@ class CancelControlTest(TempDirTestCase):
         self.addCleanup(setattr, aconv._thread, "interrupt_main", original_interrupt)
         # start_stdin_control installs handlers on the way past; leave the
         # runner's own signal disposition as it found it.
-        for number in (signal.SIGTERM, signal.SIGINT):
+        for name in ("SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK"):
+            number = getattr(signal, name, None)
+            if number is None:
+                continue
             self.addCleanup(signal.signal, number, signal.getsignal(number))
         original_stdin = sys.stdin
         sys.stdin = io.StringIO("cancel\n")
@@ -725,7 +1078,7 @@ class InterruptTest(TempDirTestCase):
         plan = self._plan(40)
         started = []
 
-        def slow_convert(source_file, dest_file, extra_args=None):
+        def slow_convert(source_file, dest_file, extra_args=None, overwrite=False):
             started.append(source_file)
             if len(started) == 1:
                 # Ctrl-C arriving mid-batch, which is the case that matters.
@@ -794,7 +1147,7 @@ class InterruptTest(TempDirTestCase):
         plan = self._plan(6)
         converted = []
 
-        def fake_convert(source_file, dest_file, extra_args=None):
+        def fake_convert(source_file, dest_file, extra_args=None, overwrite=False):
             converted.append(source_file)
             return None
 
@@ -811,7 +1164,7 @@ class InterruptTest(TempDirTestCase):
     def test_failures_are_counted_but_do_not_stop_the_batch(self):
         plan = self._plan(4)
 
-        def flaky_convert(source_file, dest_file, extra_args=None):
+        def flaky_convert(source_file, dest_file, extra_args=None, overwrite=False):
             if source_file.name == "in2.wav":
                 return "synthetic"
             return None

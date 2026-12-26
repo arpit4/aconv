@@ -4,7 +4,7 @@
 
 A fast, offline command-line tool for converting audio files between formats
 (e.g. `.m4a` to `.mp3`) using `ffmpeg`. It mirrors your folder structure, converts
-files in parallel, and never lets one output quietly overwrite another. Works
+files in parallel, and never replaces a file you already have unless you ask it to. Works
 interactively or unattended from cron and CI.
 
 ## Features
@@ -14,12 +14,13 @@ interactively or unattended from cron and CI.
 - **Quality Control**: Set bitrate, VBR quality, and sample rate via flags.
 - **Smart Directory Handling**: Replicates the original folder structure in the destination.
 - **Collision-Safe**: Files that would map to the same output name (e.g. `song.wav` and `song.flac` both mapping to `song.mp3`) are disambiguated instead of silently overwritten. Comparison is case-insensitive, so `SONG.wav` and `song.flac` are also kept apart on macOS and Windows.
+- **Existing Files Are Safe**: A file already at the destination is left alone and reported. `--overwrite` replaces it, and even then only once the new one is complete.
 - **Existing File Detection**: Automatically detects files that are already in the target format and offers to copy, move, or skip them without re-encoding. Copied and moved files reserve their destination first, so a conversion can never overwrite one.
 - **Tags and Cover Art**: Metadata is carried over, and embedded cover art is kept whenever the target container supports it.
 - **Lossless Remuxing**: A file whose audio is already a codec the target container stores natively (e.g. FLAC inside `.mka` going to `.flac`) has its stream copied bit-for-bit instead of re-encoded: no generation loss, and near-instant. Any quality flag forces a real encode.
-- **Honest Exit Status**: Exits non-zero if any file failed, lists every failure with a one-line reason at the end of the run, and never leaves a truncated output file behind.
+- **Honest Exit Status**: Exits non-zero if any file failed, lists every failure with a one-line reason at the end of the run, and never leaves a truncated file under a finished output's name.
 - **Format Filtering**: Optionally filter conversions to a specific source extension.
-- **Scriptable**: `--dry-run`, `--skip-existing`, `--on-existing` and `--no-input` mean cron and CI never hit a prompt.
+- **Scriptable**: `--dry-run`, `--overwrite`, `--on-existing` and `--no-input` mean cron and CI never hit a prompt.
 - **Clean Progress Bar**: Shows conversion progress via `tqdm`, weighted by audio length so a long podcast does not stall the bar.
 - **Machine-Readable Progress**: `--progress jsonl` streams one JSON object per line on stdout for GUIs and other wrappers, with a stdin cancel channel via `--stdin-control`.
 - **Optional GUI**: A Tk front end, `python3 aconv_gui.py`, standard library only, that drives the CLI over that protocol. The CLI stays the primary tool.
@@ -112,10 +113,25 @@ python3 aconv.py /path/to/my_music mp3 --quality 2 --sample-rate 44100
 python3 aconv.py /path/to/my_music mp3 --dry-run
 ```
 
-**Resume an interrupted run, leaving finished outputs alone:**
+**Resume an interrupted run:** repeat the same command. Finished outputs are
+left alone.
+
+**Convert again with other settings, replacing the earlier outputs:**
 ```bash
-python3 aconv.py /path/to/my_music mp3 --skip-existing
+python3 aconv.py /path/to/my_music mp3 --bitrate 192k --overwrite
 ```
+
+### Files Already at the Destination
+
+A file that already has an output's name is never touched by default. It may be
+an earlier result or an original of yours, and nothing on disk tells the two
+apart, so aconv leaves it alone, says so, and carries on with the rest. A long list is
+shortened, except under `--dry-run`.
+
+`--overwrite` replaces such files. It means every one of them, so take care in
+two cases where the file may be an original rather than an earlier result: when
+converting in place, and when repeating a run that used `--on-existing move`.
+Add `--dry-run` to see the list first.
 
 ### Files Already in the Target Format
 
@@ -131,6 +147,10 @@ python3 aconv.py /path/to/my_music mp3 --on-existing copy
 
 An interactive `move` asks for a typed confirmation first. `--on-existing move`
 does not, because passing the flag is itself the confirmation.
+
+Files are copied or moved after the conversions. If a conversion fails, a file of
+the same name that was due to move stays where it is, so that repeating the
+command works out the same names and picks up what is missing.
 
 A move is atomic, including across filesystems: an interrupt mid-move leaves
 either the intact original or a complete destination file, never neither.
@@ -167,7 +187,7 @@ that checks it will never misparse a newer aconv:
 $ python3 aconv.py /home/me/music mp3 --progress jsonl
 {"event": "hello", "protocol": 1, "version": "0.2.0"}
 {"event": "scan", "found": 2, "to_convert": 2, "already_in_format": 0}
-{"event": "plan", "keep": 0, "convert": 2, "remux": 0, "dest": "/home/me/music_mp3", "on_existing": "skip"}
+{"event": "plan", "keep": 0, "convert": 2, "remux": 0, "skipped": 0, "dest": "/home/me/music_mp3", "on_existing": "skip"}
 {"event": "probe", "done": 1, "total": 2}
 {"event": "probe", "done": 2, "total": 2}
 {"event": "file_start", "source": "/home/me/music/track02.wav", "dest": "/home/me/music_mp3/track02.mp3", "action": "convert"}
@@ -182,7 +202,7 @@ emits `file_failed` with the captured ffmpeg stderr, an interrupt emits
 `interrupted` with the number of files dropped, dry runs list each planned
 file as a `plan_item`, and every fatal exit is preceded by an `error` event.
 In `plan`, `convert` and `remux` are disjoint counts: their sum is the whole
-batch.
+batch. `skipped` counts the files left out because their output already exists.
 
 `--stdin-control` (valid only with `--progress jsonl`) adds a cancel channel:
 the process watches stdin, and the line `cancel`, or EOF, which is what a
@@ -190,8 +210,8 @@ crashed controller looks like, stops the run and exits `130`, just as Ctrl-C
 does on a terminal. It also terminates the conversions already running, since
 no signal reaches them through a pipe the way a terminal's Ctrl-C reaches the
 whole process group; their partial outputs are removed as usual. `SIGTERM`
-does the same, so a controller that gives up on the channel and kills the
-process still leaves no orphaned `ffmpeg` behind.
+does the same, in every mode, so a controller that gives up on the channel and
+kills the process still leaves no orphaned `ffmpeg` behind.
 
 The stream is for detail; the process exit code stays the ground truth of the
 outcome, with the same meanings as ever (see [Exit Status](#exit-status)).
@@ -207,7 +227,8 @@ outcome, with the same meanings as ever (see [Exit Status](#exit-status)).
 | `--quality` | VBR quality (ffmpeg `-q:a`, e.g. `2` for mp3). Cannot be combined with `--bitrate` | ffmpeg default |
 | `--sample-rate` | Target sample rate in Hz (e.g. `44100`) | source rate |
 | `--on-existing` | `copy`, `move` or `skip` files already in the target format, without prompting | prompt on a terminal, otherwise `skip` |
-| `--skip-existing` | Leave outputs that already exist alone instead of re-encoding them | re-encode everything |
+| `--overwrite` | Replace files that already exist at the destination | leave them alone |
+| `--skip-existing` | Leave files that already exist at the destination alone. The default, kept for existing scripts. Cannot be combined with `--overwrite` | on |
 | `--dry-run` | Print the plan and exit without writing anything | off |
 | `--no-input` | Never prompt; use the defaults and fail if a required value is missing | off |
 | `--progress` | How to report progress: `bar`, `jsonl` (one JSON object per line on stdout, for machine consumers) or `none` | `bar` |
@@ -216,13 +237,18 @@ outcome, with the same meanings as ever (see [Exit Status](#exit-status)).
 ### Exit Status
 
 `0` when every file converted, `1` on a usage error or if any file failed to convert,
-`2` on invalid arguments, `130` if the run was cancelled, either with Ctrl-C or
-through the `--stdin-control` channel.
+`2` on invalid arguments, `130` if the run was cancelled: with Ctrl-C, by
+`SIGTERM`, by closing the terminal, or through the `--stdin-control` channel.
 
-Ctrl-C drops everything still queued and waits only for the conversions already
-running, so it stops in about the time one file takes rather than finishing the
-batch. Any half-written output is removed, so a later `--skip-existing` run
-resumes from the last file that actually completed.
+Ctrl-C drops everything still queued and stops the conversions already running,
+so the run ends at once rather than finishing the batch. Any half-written output
+is removed, so running the same command again resumes from the last file that
+actually completed.
+
+Outputs are written under a temporary name, `.aconv-*.partial.*`, and renamed
+when complete. Only a run that gets no chance to clean up, through `SIGKILL` or
+a power cut, can leave one behind. It is ignored by later runs and safe to
+delete.
 
 ## Graphical interface (optional)
 
@@ -239,8 +265,8 @@ python3 aconv/aconv_gui.py
 It offers the same conversions with the same defaults: pick a source and a
 format, preview the plan with a dry run, watch per-file progress weighted by
 audio length, read the raw ffmpeg output behind any failure, and cancel
-mid-run, after which the Convert button offers a resume that leaves finished
-outputs alone. Moving files already in the target format asks for the same
+mid-run, after which the Convert button offers to resume. Files that already
+exist at the destination are left alone unless you tick the box to replace them. Moving files already in the target format asks for the same
 typed confirmation as the CLI.
 
 ffmpeg is still required. When it is not found, the GUI shows the install
@@ -268,7 +294,8 @@ missing, install your distribution's Tk package. On Debian and Ubuntu that is
    just means a normal encode.
 5. Measures the audio length of each file with `ffprobe`, to weight the progress
    bar. If any file cannot be measured, the bar counts files instead.
-6. Runs one `ffmpeg` process per file, several at a time. A conversion that fails
+6. Runs one `ffmpeg` process per file, several at a time, each writing to a
+   temporary name that is renamed on success. A conversion that fails
    has its half-written output removed and listed in the summary at the end, and
    the run finishes with a non-zero exit status.
 

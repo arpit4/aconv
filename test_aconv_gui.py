@@ -24,7 +24,7 @@ def settings(**overrides):
     """A full settings dict: build_argv always sees every key, like the App sends."""
     base = dict(source="/in/music", format="mp3", dest=None, workers=None,
                 bitrate=None, quality=None, sample_rate=None,
-                on_existing=None, skip_existing=False, dry_run=False)
+                on_existing=None, overwrite=False, dry_run=False)
     base.update(overrides)
     return base
 
@@ -57,7 +57,7 @@ class BuildArgvTest(unittest.TestCase):
         argv = aconv_gui.build_argv(settings())
 
         for flag in ("--dest", "--workers", "--bitrate", "--quality",
-                     "--sample-rate", "--skip-existing", "--dry-run"):
+                     "--sample-rate", "--overwrite", "--dry-run"):
             self.assertNotIn(flag, argv)
 
     def test_value_flags_carry_their_values(self):
@@ -74,8 +74,8 @@ class BuildArgvTest(unittest.TestCase):
         self.assertEqual(flag_value(argv, "--quality"), "2")
 
     def test_boolean_settings_become_bare_flags(self):
-        argv = aconv_gui.build_argv(settings(skip_existing=True, dry_run=True))
-        self.assertIn("--skip-existing", argv)
+        argv = aconv_gui.build_argv(settings(overwrite=True, dry_run=True))
+        self.assertIn("--overwrite", argv)
         self.assertIn("--dry-run", argv)
 
     def test_bitrate_and_quality_together_raise(self):
@@ -420,6 +420,42 @@ class AppCancelPathsTest(unittest.TestCase):
         self.app._finish_run({"event": "_exit", "returncode": 130, "stderr_tail": ""})
 
         self.assertEqual(self.app.status_label.cget("text"), "Preview cancelled.")
+
+    def finish(self, returncode, converted=0, skipped=0, edit=None):
+        self.app._reset_run_state(dry_run=False)
+        self.app.run_form = self.app._form_state()
+        if edit is not None:
+            edit()
+        self.app.counts["converted"] = converted
+        self.app.plan_info = {"skipped": skipped}
+        self.app._finish_run({"event": "_exit", "returncode": returncode, "stderr_tail": ""})
+
+    def test_resume_is_offered_only_for_the_same_unfinished_run(self):
+        self.finish(130)
+        self.assertFalse(self.app.resume_pending, "nothing finished, nothing to resume")
+
+        self.finish(130, converted=1)
+        self.assertTrue(self.app.resume_pending)
+        self.app.bitrate_var.set("192k")
+        self.assertFalse(self.app.resume_pending, "other settings are a new run")
+
+        self.finish(130, converted=1)
+        self.finish(0, converted=1)
+        self.assertFalse(self.app.resume_pending, "the resumed run finished")
+
+        self.finish(130, skipped=2)
+        self.assertTrue(self.app.resume_pending, "a resumed run cancelled early still resumes")
+
+        self.finish(130, converted=1, edit=lambda: self.app.bitrate_var.set("64k"))
+        self.assertFalse(self.app.resume_pending, "the form was edited during the run")
+
+        self.app.overwrite_var.set(True)
+        self.finish(130, converted=1)
+        self.assertFalse(self.app.resume_pending)
+
+    def test_existing_files_left_alone_are_reported(self):
+        self.finish(0, skipped=3)
+        self.assertIn("3 existing file(s) left alone", self.app.status_label.cget("text"))
 
     def test_force_cancel_never_touches_a_newer_run(self):
         class Stub:
