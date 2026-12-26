@@ -44,6 +44,7 @@ FFMPEG_FALLBACK_DIRS = ('/opt/homebrew/bin', '/usr/local/bin')
 # Substrings of ffmpeg's stderr mapped to one plain-English sentence each,
 # matched case-insensitively, most specific first.
 ERROR_PATTERNS = (
+    ('no audio track', "There is no audio track in this file."),
     ('invalid data found', "The file is corrupt or is not valid audio data."),
     ('corrupt', "The file is corrupt or is not valid audio data."),
     ('permission denied', "Permission was denied reading the source or writing the destination."),
@@ -102,19 +103,23 @@ def parse_event(line):
     return None
 
 
-def translate_error(stderr_text):
+def translate_error(stderr_text, last=False):
     """One plain-English sentence for ffmpeg's captured stderr.
 
     Unrecognised output falls back to its first non-blank line, so an
-    unexpected failure is still reported in ffmpeg's own words.
+    unexpected failure is still reported in ffmpeg's own words. `last` looks
+    at the last line only, for the tail of a whole run: that is where a crash
+    says what went wrong, and earlier lines are about other files.
     """
-    lowered = (stderr_text or '').lower()
+    lines = [line.strip() for line in (stderr_text or '').splitlines() if line.strip()]
+    if last:
+        lines = lines[-1:]
+    lowered = "\n".join(lines).lower()
     for pattern, sentence in ERROR_PATTERNS:
         if pattern in lowered:
             return sentence
-    for line in (stderr_text or '').splitlines():
-        if line.strip():
-            return line.strip()
+    if lines:
+        return lines[0]
     return "ffmpeg reported no error output."
 
 
@@ -150,7 +155,10 @@ class Runner:
     def start(self):
         self.process = subprocess.Popen(
             self.argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            stdin=subprocess.PIPE, text=True, env=self.env)
+            stdin=subprocess.PIPE, text=True, env=self.env,
+            # The protocol is ASCII JSON; the rest is diagnostics, which must
+            # never take the reader down over an odd byte in a file name.
+            encoding='utf-8', errors='replace')
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._reader.start()
 
@@ -264,11 +272,13 @@ class App:
         self.plan_info = None
         self.error_message = None
         self.file_actions = {}
-        self.counts = {'converted': 0, 'remuxed': 0, 'failed': 0}
+        self.counts = {'converted': 0, 'remuxed': 0, 'failed': 0, 'warnings': 0}
         self.total_files = 0
         self.done_files = 0
         self.done_seconds = 0.0
-        self.seconds_reliable = True
+        self.total_seconds = None
+        self.scan_info = None
+        self.kept = 0
         self.dest_shown = None
 
     # ---------------------------------------------------------------- UI
@@ -470,9 +480,9 @@ class App:
 
     def _default_dest(self):
         """The destination the CLI would pick for the current source/format."""
-        source = self.source_var.get().strip()
+        source = self.source_var.get()
         target = self.format_var.get().strip().lower().lstrip('.')
-        if not source or not target:
+        if not source.strip() or not target:
             return None
         source_path = Path(source).expanduser().resolve()
         if source_path.is_file():
@@ -534,9 +544,11 @@ class App:
     def _collect_settings(self, dry_run):
         """The settings dict for build_argv, or None after reporting a
         validation problem to the user."""
-        source = self.source_var.get().strip()
+        # Not stripped: it comes from the picker, and a folder's name may
+        # really end in a space.
+        source = self.source_var.get()
         target = self.format_var.get().strip()
-        if not source:
+        if not source.strip():
             messagebox.showerror('aconv', 'Choose a source folder or file first.')
             return None
         if not target:
@@ -665,6 +677,7 @@ class App:
                 # what this GUI thinks it means; stop the child instead.
                 self.protocol_mismatch = True
                 self.runner.cancel()
+                self.root.after(self.FORCE_QUIT_MS, self._force_cancel, self.runner)
                 self.status_label.configure(text='GUI and aconv.py versions do not match.')
             return
         if self.protocol_mismatch:
@@ -674,6 +687,7 @@ class App:
             handler(event)
 
     def _on_event_scan(self, event):
+        self.scan_info = event
         self.status_label.configure(
             text=f"Found {event.get('found', 0)} audio file(s): "
                  f"{event.get('to_convert', 0)} to convert, "
@@ -693,7 +707,11 @@ class App:
         self.measure_label.configure(
             text=f"Measuring {event.get('done', 0)}/{event.get('total', 0)}")
 
+    def _on_event_measured(self, event):
+        self.total_seconds = event.get('total_seconds')
+
     def _on_event_keep_done(self, event):
+        self.kept = event.get('count', 0)
         word = (self.plan_info or {}).get('on_existing', 'copy')
         self.status_label.configure(
             text=f"{event.get('count', 0)} file(s) already in the target format "
@@ -711,18 +729,19 @@ class App:
         self.done_files += 1
         action = self.file_actions.get(event.get('source', ''), 'convert')
         self.counts['remuxed' if action == 'remux' else 'converted'] += 1
-        seconds = event.get('seconds')
-        if seconds is None:
-            self.seconds_reliable = False
-        else:
-            self.done_seconds += seconds
+        self.done_seconds += event.get('seconds') or 0
+        warning = event.get('warning')
+        if warning:
+            self.counts['warnings'] += 1
+            item = self.tree.insert('', 'end', values=('warning', event.get('source', ''),
+                                                       'Converted, but ffmpeg reported a problem.'))
+            self.failure_details[item] = warning
         self._update_progress()
 
     def _on_event_file_failed(self, event):
         self.counts['failed'] += 1
         self.done_files += 1
-        # A failed file has no trustworthy duration; keep the weights honest.
-        self.seconds_reliable = False
+        self.done_seconds += event.get('seconds') or 0
         error = event.get('error') or ''
         item = self.tree.insert('', 'end', values=('failed',
                                                    event.get('source', ''),
@@ -742,21 +761,15 @@ class App:
         pass  # the _exit returncode is the ground truth; done is display only
 
     def _update_progress(self):
-        """Advance the bar by audio seconds when every finished file reported
-        one, else by file counts.
-
-        The protocol carries no total-seconds figure, so the weighted total
-        is estimated from the running average across the files done so far.
-        """
-        total = max(self.total_files, self.done_files)
-        if not total:
+        """Advance the bar by audio seconds when the run measured them, so one
+        long recording among short tracks does not stall it, else by files."""
+        if self.total_seconds:
+            self.progress.configure(maximum=self.total_seconds,
+                                    value=min(self.done_seconds, self.total_seconds))
             return
-        if self.seconds_reliable and self.done_files:
-            estimated = self.done_seconds / self.done_files * total
-            if estimated > 0:
-                self.progress.configure(maximum=estimated, value=self.done_seconds)
-                return
-        self.progress.configure(maximum=total, value=self.done_files)
+        total = max(self.total_files, self.done_files)
+        if total:
+            self.progress.configure(maximum=total, value=self.done_files)
 
     # ------------------------------------------------------------- finish
 
@@ -783,23 +796,21 @@ class App:
         if returncode == 0:
             self.progress.configure(maximum=1.0, value=1.0)
             self._set_resume(False)
-            self.status_label.configure(
-                text=f"Done: {self.counts['converted']} converted, "
-                     f"{self.counts['remuxed']} remuxed.{self._skipped_note()}")
+            self.status_label.configure(text=self._done_text())
         elif self.cancel_requested or returncode == 130:
             self.status_label.configure(text='Cancelled.')
             self._prime_resume()
         else:
-            message = self.error_message or translate_error(stderr_tail)
+            message = self.error_message or translate_error(stderr_tail, last=True)
             if self.counts['failed']:
                 message = (f"Finished with {self.counts['failed']} failure(s): "
                            f"{self.counts['converted']} converted, "
-                           f"{self.counts['remuxed']} remuxed.")
+                           f"{self.counts['remuxed']} remuxed.{self._warnings_note()}")
             self.status_label.configure(text=message)
             if not self.counts['failed'] and stderr_tail:
                 self._set_detail(stderr_tail)
             self._prime_resume()
-        if self.done_files:
+        if self.done_files or self.kept:
             self.open_button.state(['!disabled'])
 
     def _finish_preview(self, returncode, stderr_tail):
@@ -817,7 +828,7 @@ class App:
             self.status_label.configure(text='Preview cancelled.')
         else:
             self.status_label.configure(
-                text=self.error_message or translate_error(stderr_tail))
+                text=self.error_message or translate_error(stderr_tail, last=True))
             if stderr_tail:
                 self._set_detail(stderr_tail)
 
@@ -830,6 +841,30 @@ class App:
                     + ((self.plan_info or {}).get('skipped') or 0)) > 0
         self._set_resume(finished and not self.overwrite_var.get()
                          and self.run_form == self._form_state())
+
+    def _done_text(self):
+        """What a finished run did, including when that was nothing."""
+        converted, remuxed = self.counts['converted'], self.counts['remuxed']
+        scan = self.scan_info or {}
+        plan = self.plan_info or {}
+        if converted or remuxed or self.kept:
+            text = f"Done: {converted} converted, {remuxed} remuxed."
+            if self.kept:
+                word = {'copy': 'copied', 'move': 'moved'}.get(plan.get('on_existing'), 'kept')
+                text += f" {self.kept} {word}."
+        elif not scan.get('found'):
+            text = 'No audio files found.'
+        elif scan.get('already_in_format') and not scan.get('to_convert'):
+            text = (f"Nothing to convert: {scan['already_in_format']} file(s) are already "
+                    "in the target format.")
+        else:
+            text = 'Nothing to convert.'
+        return text + self._warnings_note() + self._skipped_note()
+
+    def _warnings_note(self):
+        warnings = self.counts['warnings']
+        return (f" {warnings} converted with warnings: listen to them before deleting "
+                "the sources.") if warnings else ''
 
     def _skipped_note(self):
         skipped = (self.plan_info or {}).get('skipped') or 0

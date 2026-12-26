@@ -186,21 +186,32 @@ that checks it will never misparse a newer aconv:
 ```console
 $ python3 aconv.py /home/me/music mp3 --progress jsonl
 {"event": "hello", "protocol": 1, "version": "0.2.0"}
-{"event": "scan", "found": 2, "to_convert": 2, "already_in_format": 0}
+{"event": "scan", "found": 2, "to_convert": 2, "already_in_format": 0, "unreadable": 0}
 {"event": "plan", "keep": 0, "convert": 2, "remux": 0, "skipped": 0, "dest": "/home/me/music_mp3", "on_existing": "skip"}
 {"event": "probe", "done": 1, "total": 2}
 {"event": "probe", "done": 2, "total": 2}
+{"event": "measured", "total_seconds": 2.0}
 {"event": "file_start", "source": "/home/me/music/track02.wav", "dest": "/home/me/music_mp3/track02.mp3", "action": "convert"}
 {"event": "file_start", "source": "/home/me/music/track01.wav", "dest": "/home/me/music_mp3/track01.mp3", "action": "convert"}
 {"event": "file_done", "source": "/home/me/music/track01.wav", "dest": "/home/me/music_mp3/track01.mp3", "seconds": 1.0}
 {"event": "file_done", "source": "/home/me/music/track02.wav", "dest": "/home/me/music_mp3/track02.mp3", "seconds": 1.0}
-{"event": "done", "converted": 2, "failed": 0}
+{"event": "done", "converted": 2, "failed": 0, "warnings": 0}
 ```
 
 Conversions run in parallel, so the per-file events interleave. A failed file
-emits `file_failed` with the captured ffmpeg stderr, an interrupt emits
-`interrupted` with the number of files dropped, dry runs list each planned
-file as a `plan_item`, and every fatal exit is preceded by an `error` event.
+emits `file_failed` with the captured ffmpeg stderr. A file that converted while
+ffmpeg complained emits `file_done` with ffmpeg's words in a `warning` field. A
+cancel emits `interrupted` once. Each file it kept from finishing either gets a
+`file_cancelled`, with or without a `file_start` before it, or is only counted in
+the `dropped` field of `interrupted`. Dry runs
+list each planned file as a `plan_item`. `measured` gives the total audio length
+once it is known, or `null` when the progress has to count files instead.
+
+Every fatal exit is preceded by an `error` event, with one exception: a command
+line that argparse itself rejects exits `2` before the stream starts, so in that
+case there is no `hello` either. New fields and events may be added without a
+protocol change, so ignore the ones you do not know.
+
 In `plan`, `convert` and `remux` are disjoint counts: their sum is the whole
 batch. `skipped` counts the files left out because their output already exists.
 
@@ -221,9 +232,9 @@ outcome, with the same meanings as ever (see [Exit Status](#exit-status)).
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--dest` | Destination directory | `<source>_<format>` next to the source |
-| `--ext` | Only convert this source extension (e.g. `m4a`) | all audio files |
+| `--ext` | Only convert this source extension (e.g. `m4a`). May name one a scan would otherwise ignore, such as `mp4` | all audio files |
 | `--workers` | Number of parallel conversions | half the CPU cores |
-| `--bitrate` | Target audio bitrate / CBR (e.g. `320k`). Cannot be combined with `--quality` | ffmpeg default |
+| `--bitrate` | Target audio bitrate / CBR (e.g. `320k`). A bare number such as `320` is refused, because ffmpeg would read it as bits per second. Cannot be combined with `--quality` | ffmpeg default |
 | `--quality` | VBR quality (ffmpeg `-q:a`, e.g. `2` for mp3). Cannot be combined with `--bitrate` | ffmpeg default |
 | `--sample-rate` | Target sample rate in Hz (e.g. `44100`) | source rate |
 | `--on-existing` | `copy`, `move` or `skip` files already in the target format, without prompting | prompt on a terminal, otherwise `skip` |
@@ -235,6 +246,12 @@ outcome, with the same meanings as ever (see [Exit Status](#exit-status)).
 | `--stdin-control` | Read control lines from stdin; `cancel` or EOF stops the run like Ctrl-C, ending the conversions in flight. Requires `--progress jsonl` | off |
 
 ### Exit Status
+
+A file that converted while ffmpeg complained about it still counts as converted,
+but is listed at the end of the run. The cause is often harmless, such as stray
+bytes after the audio, but it can be damage that ffmpeg skipped, so listen to the
+file before deleting the source. The absence of a complaint proves nothing: ffmpeg
+does not notice every truncated file.
 
 `0` when every file converted, `1` on a usage error or if any file failed to convert,
 `2` on invalid arguments, `130` if the run was cancelled: with Ctrl-C, by
@@ -266,8 +283,7 @@ It offers the same conversions with the same defaults: pick a source and a
 format, preview the plan with a dry run, watch per-file progress weighted by
 audio length, read the raw ffmpeg output behind any failure, and cancel
 mid-run, after which the Convert button offers to resume. Files that already
-exist at the destination are left alone unless you tick the box to replace them. Moving files already in the target format asks for the same
-typed confirmation as the CLI.
+exist at the destination are left alone unless you tick the box to replace them. Moving files already in the target format asks for confirmation first.
 
 ffmpeg is still required. When it is not found, the GUI shows the install
 command for your platform ready to copy, and it also checks the usual
@@ -308,12 +324,23 @@ missing, install your distribution's Tk package. On Debian and Ubuntu that is
   to your intended codec (e.g. `.mp3`, `.opus`) when bitrate matters.
 - **Which files a directory scan picks up.** Audio-only containers (`.mp3`, `.m4a`,
   `.flac`, `.wav`, `.ogg`, `.opus`, `.aiff`, `.mka`, `.wv`, `.ape` and friends), so
-  that scanning a folder of home videos does not quietly rip their soundtracks. A
-  file named directly on the command line is converted whatever its extension, since
-  ffmpeg reads far more containers than that list covers.
+  that scanning a folder of home videos does not quietly rip their soundtracks.
+  `--ext` adds the extension it names, so `--ext mp4` does convert those videos'
+  audio. A file named directly on the command line is converted whatever its
+  extension. macOS `._name` companion files are ignored, and a folder that cannot
+  be read is reported.
+- **Only audio comes out.** A video's picture is never copied into the output, and
+  when a file has several audio tracks the first one is converted.
+- **Bit depth.** Converting a 24-bit or float lossless source to `.wav` or `.aiff`
+  keeps that depth. Everything else gets the usual 16 bits.
+- **Matroska.** A `.mka` target takes most audio as it is, so it is copied in
+  without re-encoding wherever possible. Anything else is encoded with the ffmpeg
+  build's default for the container, which is often lossy.
+- **Paths.** A leading `~` in the source or `--dest` is expanded, also when the
+  shell did not get the chance to.
 - **A destination inside the source tree is excluded from the scan**, so re-running
   the same command does not start converting its own output.
-- **Cover art.** Art is copied as-is into `.mp3`, `.flac`, `.m4a`, `.m4b` and `.mp4`
+- **Cover art.** The first embedded picture is copied as-is into `.mp3`, `.flac`, `.m4a`, `.m4b` and `.mp4`
   outputs. For any other target it is dropped, because ffmpeg would otherwise try to
   re-encode the picture with the container's default video codec and fail (converting
   a file with embedded art to `.ogg` fails outright without this).

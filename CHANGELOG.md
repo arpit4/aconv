@@ -35,6 +35,37 @@ Closes several ways a run could lose or damage files.
   where they were going.
 - A filesystem error on one conversion is reported as that file's failure
   instead of ending the run with a traceback.
+- **Mistakes are caught before the run starts.** `--bitrate 320` is refused
+  with the likely meaning, `320k`, where it used to be passed on as 320 bits
+  per second. A format that is not a file extension, and a `--dest` that is a
+  file, each give one clear error.
+- **Complaints from ffmpeg are no longer swallowed.** When it converts a file
+  but reports a problem on the way, such as damaged audio it skipped, the file
+  is listed at the end of the run and marked in the jsonl stream and the GUI.
+- **A `--dest` that contains the source finds the source.** It used to report
+  no audio files and exit 0.
+- **24-bit and float sources keep their depth** when converted to WAV or AIFF.
+  They were cut to 16 bits without notice.
+- **A video named directly gives only its audio.** Converting to `.m4a` used to
+  copy the whole video track into the output.
+- **`.mka` targets copy the audio in** for all common codecs, where the build's
+  default encoder, often a lossy one, used to be applied.
+- **The first audio track is the one converted** when a file has several.
+- **Scans are sorted and say what they could not read.** Output names no longer
+  depend on scan order or on `--ext`, so a name chosen by an earlier version
+  for one of two colliding files may now go to the other. (Copying or moving
+  files already in the target format still claims their names first.) macOS `._name` files
+  are ignored, and `--ext` can name an extension outside the built-in list.
+- A leading `~` in the source or `--dest` is expanded.
+- Moving a symbolic link puts a copy of the file it points to at the
+  destination and removes the link, so the result plays.
+- The jsonl stream gains `measured`, `file_cancelled`, a `warning` field on
+  `file_done`, `seconds` on `file_failed`, and counts for unreadable folders
+  and warnings. Cancelled files are no longer reported as `file_failed`, and
+  an unexpected crash is preceded by an `error` event.
+- **GUI:** the progress bar follows audio length, as documented. The final
+  status says what happened, including when that was nothing. Cancelled files
+  are not listed as failures.
 - The supported minimum is now Python 3.9, up from 3.7, and CI runs 3.9
   through 3.15. Older versions were never covered by CI.
 - The jsonl `plan` event has a new `skipped` count. The protocol version is

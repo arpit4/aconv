@@ -454,6 +454,67 @@ class AppCancelPathsTest(unittest.TestCase):
         self.finish(0, skipped=3)
         self.assertIn("3 existing file(s) left alone", self.app.status_label.cget("text"))
 
+    def test_progress_follows_the_audio_measured_not_the_file_count(self):
+        self.app._reset_run_state(dry_run=False)
+        self.app.runner = None
+        for event in ({"event": "plan", "convert": 4, "remux": 0},
+                      {"event": "measured", "total_seconds": 1000.0},
+                      {"event": "file_done", "source": "short.wav", "seconds": 100.0}):
+            self.app._handle_event(event)
+
+        self.assertAlmostEqual(float(self.app.progress.cget("value"))
+                               / float(self.app.progress.cget("maximum")), 0.1)
+
+    def test_a_warning_is_listed_and_counted(self):
+        self.app._reset_run_state(dry_run=False)
+        self.app._handle_event({"event": "file_done", "source": "bad.wav", "seconds": 1.0,
+                                "warning": "invalid residual"})
+        self.app._finish_run({"event": "_exit", "returncode": 0, "stderr_tail": ""})
+
+        rows = [self.app.tree.item(i, "values")[0] for i in self.app.tree.get_children()]
+        self.assertEqual(rows, ["warning"])
+        self.assertIn("1 converted with warnings", self.app.status_label.cget("text"))
+
+    def test_warnings_are_counted_beside_failures(self):
+        self.app._reset_run_state(dry_run=False)
+        self.app._handle_event({"event": "file_done", "source": "bad.wav", "seconds": 1.0,
+                                "warning": "invalid residual"})
+        self.app._handle_event({"event": "file_failed", "source": "worse.wav", "error": "boom"})
+        self.app.run_form = self.app._form_state()
+        self.app._finish_run({"event": "_exit", "returncode": 1, "stderr_tail": ""})
+
+        status = self.app.status_label.cget("text")
+        self.assertIn("1 failure(s)", status)
+        self.assertIn("1 converted with warnings", status)
+
+    def test_a_run_that_did_nothing_says_so(self):
+        cases = (
+            ({"found": 0}, {}, 0, "No audio files found."),
+            ({"found": 2, "to_convert": 0, "already_in_format": 2}, {"on_existing": "skip"}, 0,
+             "Nothing to convert: 2 file(s) are already in the target format"),
+            ({"found": 2, "to_convert": 0, "already_in_format": 2},
+             {"on_existing": "copy", "skipped": 2}, 0,
+             "already in the target format. 2 existing file(s) left alone."),
+            ({"found": 2, "to_convert": 0, "already_in_format": 2}, {"on_existing": "copy"}, 2,
+             "2 copied."),
+        )
+        for scan, plan, kept, expected in cases:
+            with self.subTest(expected=expected):
+                self.app._reset_run_state(dry_run=False)
+                self.app._handle_event(dict(scan, event="scan"))
+                self.app._handle_event(dict(plan, event="plan"))
+                if kept:
+                    self.app._handle_event({"event": "keep_done", "count": kept})
+                self.app._finish_run({"event": "_exit", "returncode": 0, "stderr_tail": ""})
+                self.assertIn(expected, self.app.status_label.cget("text"))
+                self.assertEqual(self.app.open_button.instate(["!disabled"]), bool(kept))
+
+    def test_a_crash_is_reported_in_its_last_line(self):
+        self.app._reset_run_state(dry_run=False)
+        self.app._finish_run({"event": "_exit", "returncode": 1,
+                              "stderr_tail": "a.wav: Permission denied\nTraceback ...\nOSError: boom\n"})
+        self.assertEqual(self.app.status_label.cget("text"), "OSError: boom")
+
     def test_force_cancel_never_touches_a_newer_run(self):
         class Stub:
             def __init__(self):
