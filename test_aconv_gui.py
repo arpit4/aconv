@@ -336,23 +336,17 @@ class RunnerProtocolTest(TempDirTestCase):
 class AppSmokeTest(unittest.TestCase):
     def test_the_window_builds_and_destroys(self):
         # Tk needs a display, which headless CI runners do not have, so the
-        # probe has to run inside the test rather than at import time.
+        # probe has to run inside the test rather than at import time. The
+        # App itself is the probe: Tk 9 on macOS crashes when a root that
+        # never handled an event is destroyed and a later one is then updated.
         try:
             import tkinter
         except ImportError as exc:
             self.skipTest(f"tkinter is not installed: {exc}")
         try:
-            probe = tkinter.Tk()
+            app = aconv_gui.App()
         except tkinter.TclError as exc:
             self.skipTest(f"no display available: {exc}")
-        probe.destroy()
-
-        try:
-            app = aconv_gui.App()
-        except TypeError:
-            # The dictated API does not pin the constructor, so accept the
-            # other conventional shape: a root passed in.
-            app = aconv_gui.App(tkinter.Tk())
 
         if isinstance(app, tkinter.Misc):
             window = app
@@ -380,6 +374,9 @@ class AppCancelPathsTest(unittest.TestCase):
         except tkinter.TclError as exc:
             self.skipTest(f"no display available: {exc}")
         self.app.root.withdraw()
+        # Every root has to handle its idle events before it is destroyed, or
+        # Tk 9 on macOS crashes when a later test updates a new one.
+        self.app.root.update_idletasks()
         self.addCleanup(self._destroy)
 
     def _destroy(self):

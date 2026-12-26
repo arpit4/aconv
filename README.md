@@ -27,8 +27,8 @@ interactively or unattended from cron and CI.
 
 ## Requirements
 
-1. **Python 3.7 or newer** (no third-party packages beyond `tqdm`). CI covers
-   3.9 through 3.13 on Linux and macOS.
+1. **Python 3.10 or newer** (no third-party packages beyond `tqdm`). CI covers
+   3.10 through 3.15 on Linux and macOS.
 2. **ffmpeg**: Must be installed and accessible in your system's PATH.
    - macOS: `brew install ffmpeg`
    - Linux: `sudo apt install ffmpeg`
