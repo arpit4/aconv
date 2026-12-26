@@ -5,6 +5,7 @@ import errno
 import json
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
@@ -57,10 +58,34 @@ REMUX_CODECS = {
     'm4a': {'aac', 'alac'},
     'm4b': {'aac', 'alac'},
     'ogg': {'vorbis'},
+    # Matroska takes nearly anything, and its default encoder varies from one
+    # ffmpeg build to the next (often a lossy one), so copy wherever possible.
+    'mka': {'flac', 'alac', 'wavpack', 'tta', 'truehd', 'mp2', 'mp3', 'aac',
+            'opus', 'vorbis', 'ac3', 'eac3', 'dts', 'pcm_u8',
+            'pcm_s16le', 'pcm_s24le', 'pcm_s32le', 'pcm_f32le', 'pcm_f64le',
+            'pcm_s16be', 'pcm_s24be', 'pcm_s32be'},
     # WAV is little-endian only; the big-endian and companded pcm variants
     # would have to be converted anyway.
     'wav': {'pcm_u8', 'pcm_s16le', 'pcm_s24le', 'pcm_s32le', 'pcm_f32le', 'pcm_f64le'},
 }
+
+# Targets that hold plain PCM, with the byte order each one wants. ffmpeg
+# writes 16 bits unless told otherwise, which silently cuts down a 24-bit or
+# float source, so those get a matching codec chosen per file.
+PCM_TARGETS = {'wav': 'le', 'aiff': 'be', 'aif': 'be', 'aifc': 'be'}
+
+# Sources whose extra depth is real. A lossy decoder also hands over float
+# samples, but there is nothing beyond 16 bits in them worth the space.
+LOSSLESS_CODECS = {'flac', 'alac', 'wavpack', 'ape', 'tta', 'truehd', 'mlp',
+                   'wmalossless', 'tak', 'mp4als', 's302m'}
+
+# Complaints about a tag, which say nothing about the audio. ffmpeg drops the
+# tag and carries on, and some taggers write the same defect into every file.
+TAG_COMPLAINT = re.compile(r'Incorrect BOM value|Error reading frame \S+, skipped')
+
+# What convert_file() returns for work a cancel request stopped.
+CANCELLED = "cancelled"
+NOT_STARTED = "cancelled before it started"
 
 # Verb and present participle for the three ways of handling files that are
 # already in the target format, keyed by the first letter of the choice.
@@ -83,6 +108,9 @@ def load_tqdm():
         sys.exit(1)
     return tqdm
 
+# The jsonl emitter once there is one, for the handlers in main().
+_emit = None
+
 def make_emitter():
     """The jsonl channel: one flushed JSON object per line on the real stdout.
 
@@ -91,16 +119,33 @@ def make_emitter():
     emit concurrently, so each line is serialised, written and flushed under
     one lock or the line protocol would interleave.
     """
+    global _emit
     stream, sys.stdout = sys.stdout, sys.stderr
     lock = threading.Lock()
+    interrupted = False
 
     def emit(event, **fields):
+        nonlocal interrupted
+        if event == 'interrupted':
+            # Reported where the queue was dropped if there was one, and by
+            # main() otherwise, but only ever once.
+            if interrupted:
+                return
+            interrupted = True
         line = json.dumps(dict(event=event, **fields))
         with lock:
             stream.write(line + "\n")
             stream.flush()
 
+    _emit = emit
     return emit
+
+def fail(emit, message):
+    """Report a fatal problem the way every mode expects it, and exit."""
+    if emit:
+        emit('error', message=message)
+    print(f"Error: {message}")
+    sys.exit(1)
 
 # The ffmpeg processes currently running, so a cancel request can reach them.
 # A controller on the far side of a pipe has no terminal: its ffmpeg
@@ -268,14 +313,24 @@ def put_in_place(finished, dest_file, overwrite):
             str(dest_file))
     os.replace(finished, dest_file)
 
-def find_audio_files(source_dir, ext_filter=None, exclude_dir=None):
-    audio_files = []
-    source_path = Path(source_dir)
+def normalize_ext(ext):
+    """'M4A' or '.m4a' as '.m4a'; None for no filter."""
+    if not ext:
+        return None
+    ext = ext.lower()
+    return ext if ext.startswith('.') else '.' + ext
 
-    if ext_filter:
-        ext_filter = ext_filter.lower()
-        if not ext_filter.startswith('.'):
-            ext_filter = '.' + ext_filter
+def find_audio_files(source_dir, ext_filter=None, exclude_dir=None, unreadable=None,
+                     also=None):
+    """The audio files under `source_dir`, sorted.
+
+    `also` is one more extension to pick up besides AUDIO_EXTENSIONS, for a
+    user who asked for it by name. Folders that cannot be read are appended
+    to `unreadable` so the caller can say so, where they used to be left out
+    without a word.
+    """
+    source_path = Path(source_dir)
+    ext_filter = normalize_ext(ext_filter)
 
     if source_path.is_file():
         # A file named explicitly on the command line is converted whatever its
@@ -285,18 +340,34 @@ def find_audio_files(source_dir, ext_filter=None, exclude_dir=None):
             return []
         return [source_path]
 
-    for path in source_path.rglob('*'):
+    extensions = AUDIO_EXTENSIONS | {e for e in (ext_filter, normalize_ext(also)) if e}
+
+    def on_error(error):
+        if unreadable is not None:
+            unreadable.append(error.filename)
+
+    audio_files = []
+    for folder, subfolders, names in os.walk(source_path, onerror=on_error):
+        folder = Path(folder)
         # Never pick up our own output, so that a destination inside the source
         # tree does not get re-converted on the next run.
-        if exclude_dir is not None and is_within(path, exclude_dir):
-            continue
-        if is_partial(path):
-            continue
-        if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS:
-            if ext_filter and path.suffix.lower() != ext_filter:
+        if exclude_dir is not None:
+            subfolders[:] = [d for d in subfolders if not is_within(folder / d, exclude_dir)]
+        for name in names:
+            path = folder / name
+            # '._name' is where macOS keeps a file's metadata on drives that
+            # cannot store it, not audio.
+            if name.startswith('._') or is_partial(path):
                 continue
-            audio_files.append(path)
-    return audio_files
+            suffix = path.suffix.lower()
+            if suffix not in extensions or (ext_filter and suffix != ext_filter):
+                continue
+            # Not Path.is_file(), which raises for a link into a locked folder.
+            if os.path.isfile(path):
+                audio_files.append(path)
+    # Sorted, so that the same folder always gets the same plan: which of two
+    # colliding files keeps the plain name must not depend on scan order.
+    return sorted(audio_files)
 
 def run_ffprobe(args, path):
     """ffprobe's stdout as text, or None if it could not be run to the end."""
@@ -340,16 +411,70 @@ def probe_audio_codecs(path):
 def should_stream_copy(source_file, target_format):
     """True when the audio in `source_file` already fits the target container.
 
-    Every audio stream has to match, not just the first: ffmpeg chooses which
-    stream to keep by its own heuristics, so a mixed-codec source could have
-    the wrong one copied into a container that cannot hold it. A failed probe
-    means a normal encode, slower but always safe, never a failed file.
+    Every audio stream has to match, not just the first one, which is the one
+    kept: a mixed-codec source is unusual enough to get the plain encode. So
+    does one whose probe failed, slower but always safe, never a failed file.
     """
     codecs = REMUX_CODECS.get(target_format)
     if not codecs:
         return False
     found = probe_audio_codecs(source_file)
     return found is not None and all(codec in codecs for codec in found)
+
+def probe_all(function, items, workers, emit=None):
+    """`function` over every item on a pool of probes, results in order.
+
+    Anything that stops it drops the queue first: shutdown would otherwise
+    drain it, starting a fresh ffprobe for every remaining file.
+    """
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        tasks = []
+        try:
+            for item in items:
+                tasks.append(executor.submit(function, item))
+            return [task.result() for task in tasks]
+        except BaseException as e:
+            dropped = sum(1 for task in tasks if task.cancel())
+            if emit and isinstance(e, KeyboardInterrupt):
+                emit('interrupted', dropped=dropped)
+            raise
+
+def pcm_codec_for(source_file, target_format):
+    """The PCM codec that keeps all of a lossless source's depth, or None when
+    ffmpeg's 16-bit default already does, or the probe cannot say."""
+    output = run_ffprobe(['-select_streams', 'a:0', '-show_entries',
+                          'stream=codec_name,sample_fmt,bits_per_raw_sample',
+                          '-of', 'default=nw=1'], source_file)
+    fields = dict(line.split('=', 1) for line in (output or '').splitlines() if '=' in line)
+    codec = fields.get('codec_name', '')
+    if codec not in LOSSLESS_CODECS and not codec.startswith('pcm_'):
+        return None
+    endian = PCM_TARGETS[target_format]
+    sample_fmt = fields.get('sample_fmt', '')
+    if sample_fmt.startswith('dbl'):
+        return f'pcm_f64{endian}'
+    if sample_fmt.startswith('flt'):
+        return f'pcm_f32{endian}'
+    try:
+        bits = int(fields.get('bits_per_raw_sample', ''))
+    except ValueError:
+        bits = 0
+    if bits <= 0:
+        # Not stated, which some demuxers spell as 0.
+        bits = 32 if sample_fmt.startswith(('s32', 's64')) else 16
+    if bits > 24:
+        return f'pcm_s32{endian}'
+    if bits > 16:
+        return f'pcm_s24{endian}'
+    return None
+
+def plan_pcm_codecs(convert_plan, remux_sources, target_format, workers, emit=None):
+    """Per-file ffmpeg arguments for the sources that need more than 16 bits."""
+    if target_format not in PCM_TARGETS or not shutil.which('ffprobe'):
+        return {}
+    sources = [src for src, _ in convert_plan if src not in remux_sources]
+    codecs = probe_all(lambda src: pcm_codec_for(src, target_format), sources, workers, emit)
+    return {src: ['-c:a', codec] for src, codec in zip(sources, codecs) if codec}
 
 def plan_remuxes(convert_plan, target_format, workers, emit=None):
     """The sources in `convert_plan` that can be remuxed instead of re-encoded.
@@ -359,18 +484,10 @@ def plan_remuxes(convert_plan, target_format, workers, emit=None):
     """
     if target_format not in REMUX_CODECS or not shutil.which('ffprobe'):
         return set()
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        tasks = {}
-        try:
-            for src, _ in convert_plan:
-                tasks[executor.submit(should_stream_copy, src, target_format)] = src
-            return {src for task, src in tasks.items() if task.result()}
-        except KeyboardInterrupt:
-            # Same reason as run_conversions: the queue would otherwise drain.
-            dropped = sum(1 for task in tasks if task.cancel())
-            if emit:
-                emit('interrupted', dropped=dropped)
-            raise
+    sources = [src for src, _ in convert_plan]
+    wanted = probe_all(lambda src: should_stream_copy(src, target_format), sources,
+                       workers, emit)
+    return {src for src, copy in zip(sources, wanted) if copy}
 
 def measure_durations(files, workers, use_bar=True, emit=None):
     """Per-file durations, or None if any file cannot be measured.
@@ -404,6 +521,10 @@ def measure_durations(files, workers, use_bar=True, emit=None):
             if emit:
                 emit('interrupted', dropped=dropped)
             raise
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            raise
     if any(d is None for d in durations):
         return None
     return durations
@@ -419,8 +540,12 @@ def source_tag_args(source_file):
         return ['-map_metadata', '0:s:a:0']
     return []
 
-def convert_file(source_file, dest_file, extra_args=None, overwrite=False):
+def convert_file(source_file, dest_file, extra_args=None, overwrite=False, on_warning=None):
     """Convert one file. Returns None on success, the reason on failure.
+
+    ffmpeg can exit cleanly having skipped over damaged audio. Whatever it
+    said on the way, short of remarks about tags, goes to `on_warning`: the
+    output is kept, but the user should know before deleting the source.
 
     ffmpeg writes to a temporary name that takes the final one only when it is
     complete. A failed, cancelled or killed conversion therefore never leaves
@@ -430,7 +555,7 @@ def convert_file(source_file, dest_file, extra_args=None, overwrite=False):
     if _cancel_event.is_set():
         # A worker that picked its file up after a cancel request must not
         # start a fresh encode while the run is unwinding.
-        return "cancelled before it started"
+        return NOT_STARTED
     partial = partial_path(dest_file)
     try:
         dest_file.parent.mkdir(parents=True, exist_ok=True)
@@ -445,6 +570,11 @@ def convert_file(source_file, dest_file, extra_args=None, overwrite=False):
             _, stderr = process.communicate()
         if process.returncode == 0:
             put_in_place(partial, dest_file, overwrite)
+            complaint = "\n".join(
+                line for line in stderr.decode('utf-8', errors='replace').splitlines()
+                if line.strip() and not TAG_COMPLAINT.search(line))
+            if complaint and on_warning:
+                on_warning(complaint)
             return None
     except OSError as e:
         return str(e)
@@ -453,8 +583,13 @@ def convert_file(source_file, dest_file, extra_args=None, overwrite=False):
         with contextlib.suppress(OSError):
             partial.unlink()
     if _cancel_event.is_set():
-        return "cancelled"
-    return stderr.decode('utf-8', errors='replace').strip()
+        return CANCELLED
+    error = stderr.decode('utf-8', errors='replace').strip()
+    if 'matches no streams' in error:
+        # Only the audio mapping is mandatory, and ffmpeg's advice about it is
+        # nothing the user can act on.
+        return "There is no audio track in this file."
+    return error
 
 def copy_file(source_file, dest_file, overwrite=False):
     """Copy `source_file` onto `dest_file`, which only ever appears complete."""
@@ -467,12 +602,15 @@ def copy_file(source_file, dest_file, overwrite=False):
             # Force the copy to disk before it can take the final name: a
             # rename can survive a crash that the data it points to did not.
             os.fsync(tmp.fileno())
+        # mkstemp makes the file private to its owner; an interrupt after the
+        # rename must not leave it that way.
+        shutil.copymode(source_file, tmp_name)
         put_in_place(tmp_name, dest_file, overwrite)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
         raise
-    # Last, because a locked file's flags would block the rename and cleanup.
+    # The rest last, because a locked file's flags would block the rename and cleanup.
     shutil.copystat(source_file, dest_file)
 
 def move_file(source_file, dest_file, overwrite=False):
@@ -485,22 +623,30 @@ def move_file(source_file, dest_file, overwrite=False):
     a complete copy in place. Every interruption leaves either the intact
     source or a complete destination.
     """
-    try:
-        put_in_place(source_file, dest_file, overwrite)
-        return
-    except OSError as e:
-        if e.errno != errno.EXDEV:
-            raise
+    if not os.path.islink(source_file):
+        try:
+            put_in_place(source_file, dest_file, overwrite)
+            return
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                raise
+    # A link is copied as what it points to: renamed into another folder, a
+    # relative one would point nowhere.
     copy_file(source_file, dest_file, overwrite)
     os.unlink(source_file)
 
 def build_ffmpeg_args(args, target_format, stream_copy=False):
     """Translate CLI options into ffmpeg arguments."""
-    extra = []
+    # Always the first audio track, where ffmpeg left to itself picks the one
+    # with the most channels, which can be the commentary.
+    extra = ['-map', '0:a:0']
     # Keep embedded cover art where the target container supports it, and drop
     # it everywhere else so that art does not turn into a conversion failure.
+    # 'V' is video that is not an attached picture: a film named directly must
+    # give up its soundtrack, not be copied whole into an .m4a. Only the first
+    # picture, because one the container cannot hold fails the whole file.
     if target_format in ART_CAPABLE_FORMATS:
-        extra.extend(['-c:v', 'copy'])
+        extra.extend(['-map', '0:v:0?', '-map', '-0:V?', '-c:v', 'copy'])
     else:
         extra.append('-vn')
     if stream_copy:
@@ -536,6 +682,15 @@ def is_same_file(path, other):
         return os.path.samefile(path, other)
     except OSError:
         return False
+
+def user_path(text):
+    """A path as typed, with a leading ~ expanded: a GUI field or a quoted
+    argument never passes through a shell that would do it."""
+    try:
+        return Path(text).expanduser().resolve()
+    except RuntimeError:
+        # No home directory to expand to.
+        return Path(text).resolve()
 
 def reserve_dest(dest_file, used_dests, hint=''):
     """Claim `dest_file`, adding a suffix while the path is already claimed."""
@@ -601,13 +756,17 @@ def failure_reason(err):
 
 def run_conversions(convert_plan, extra_args, workers, weights=None, bar_args=None,
                     remux_sources=frozenset(), remux_args=None, use_bar=True, emit=None,
-                    overwrite=False):
+                    overwrite=False, file_args=None, warned=None):
     """Convert every (source, destination) pair.
 
     Sources in `remux_sources` run with `remux_args` instead of `extra_args`,
     so a remux and an encode can share one batch, one bar and one summary.
 
+    `file_args` holds extra arguments for individual sources that are encoded.
+
     Returns (success_count, failures), the failures as (source, stderr) pairs.
+    Files that converted but drew complaints from ffmpeg are appended to
+    `warned` in the same form.
     Each failure is also tqdm.write()n the moment it happens: on a long batch
     the returned list is hours away, and trouble should be visible live.
 
@@ -640,25 +799,37 @@ def run_conversions(convert_plan, extra_args, workers, weights=None, bar_args=No
 
     def convert_one(source_file, dest_file):
         try:
-            results.put((source_file, run_one(source_file, dest_file), None))
+            results.put((source_file, *run_one(source_file, dest_file), None))
         except BaseException as e:
-            results.put((source_file, None, e))
+            results.put((source_file, None, None, e))
 
     def run_one(source_file, dest_file):
+        names = dict(source=str(source_file), dest=str(dest_file))
+        if _cancel_event.is_set():
+            # Not a failure, and it never started: say neither.
+            if emit:
+                emit('file_cancelled', **names)
+            return NOT_STARTED, None
+        remux = source_file in remux_sources
         if emit:
-            emit('file_start', source=str(source_file), dest=str(dest_file),
-                 action='remux' if source_file in remux_sources else 'convert')
-        error = convert_file(source_file, dest_file,
-                             remux_args if source_file in remux_sources else extra_args,
-                             overwrite)
+            emit('file_start', **names, action='remux' if remux else 'convert')
+        ffmpeg_args = remux_args if remux else extra_args
+        if not remux and file_args and source_file in file_args:
+            ffmpeg_args = list(ffmpeg_args or []) + file_args[source_file]
+        complaints = []
+        error = convert_file(source_file, dest_file, ffmpeg_args, overwrite, complaints.append)
+        warning = complaints[0] if complaints else None
         if emit:
-            if error is None:
-                emit('file_done', source=str(source_file), dest=str(dest_file),
-                     seconds=weights[source_file] if weights else None)
+            seconds = weights[source_file] if weights else None
+            if error is None and warning:
+                emit('file_done', **names, seconds=seconds, warning=warning)
+            elif error is None:
+                emit('file_done', **names, seconds=seconds)
+            elif error in (CANCELLED, NOT_STARTED):
+                emit('file_cancelled', **names)
             else:
-                emit('file_failed', source=str(source_file), dest=str(dest_file),
-                     error=error)
-        return error
+                emit('file_failed', **names, error=error, seconds=seconds)
+        return error, warning
 
     success_count = 0
     failures = []
@@ -670,15 +841,23 @@ def run_conversions(convert_plan, extra_args, workers, weights=None, bar_args=No
             with (tqdm(desc="Converting", **bar_args) if use_bar
                   else contextlib.nullcontext()) as pbar:
                 for _ in convert_plan:
-                    source, error, crash = results.get()
+                    source, error, warning, crash = results.get()
                     if crash is not None:
                         raise crash
+                    write = tqdm.write if use_bar else print
                     if error is None:
                         success_count += 1
+                        if warning:
+                            write(f"Converted {source}, but ffmpeg complained: "
+                                  f"{failure_reason(warning)}")
+                            if warned is not None:
+                                warned.append((source, warning))
+                    elif error in (CANCELLED, NOT_STARTED):
+                        # The interrupt that caused it is on its way here.
+                        pass
                     else:
                         # Print error without breaking progress bar
-                        (tqdm.write if use_bar else print)(
-                            f"Failed to convert {source}: {error}")
+                        write(f"Failed to convert {source}: {error}")
                         failures.append((source, error))
                     if pbar is not None:
                         pbar.update(weights[source] if weights else 1)
@@ -756,10 +935,20 @@ def resolve_options(argv=None):
         start_stdin_control()
 
     if args.workers < 1:
-        if emit:
-            emit('error', message="--workers must be a positive integer.")
-        print("Error: --workers must be a positive integer.")
-        sys.exit(1)
+        fail(emit, "--workers must be a positive integer.")
+    if args.sample_rate is not None and args.sample_rate < 1:
+        fail(emit, "--sample-rate must be a positive number of Hz.")
+    if args.bitrate:
+        # ffmpeg reads a bare number as bits per second, so "320" quietly
+        # gives the lowest quality the encoder has.
+        # A small m is no better: it stands for a thousandth.
+        number = re.fullmatch(r'(\d+(?:\.\d+)?)([kKM]i?)?', args.bitrate)
+        if not number or not float(number.group(1)):
+            fail(emit, f"--bitrate '{args.bitrate}' is not a bitrate. "
+                       "Use a number with a unit, for example 192k.")
+        if not number.group(2) and float(number.group(1)) < 1000:
+            fail(emit, f"--bitrate {args.bitrate} would mean {args.bitrate} bits per second. "
+                       f"Did you mean {args.bitrate}k?")
 
     # Whether the run started fully specified. The optional extension filter is
     # only worth asking about when the user is already being guided through the
@@ -790,11 +979,11 @@ def resolve_options(argv=None):
             "Enter the target audio format (e.g., mp3, wav, flac): ",
             "Target format cannot be empty. Enter the target audio format: ")
 
-    source_path = Path(args.source).resolve()
+    source_path = user_path(args.source)
 
     # Validate early, before any further prompts, so the user isn't asked
     # questions only to be told the source is missing or ffmpeg is absent.
-    if not source_path.exists():
+    if not os.path.exists(source_path):
         if emit:
             emit('error', message=f"Source '{args.source}' does not exist.")
         print(f"Error: Source '{args.source}' does not exist.")
@@ -810,10 +999,12 @@ def resolve_options(argv=None):
             args.ext = ext_input
 
     target_format = args.format.lower().lstrip('.')
+    if not re.fullmatch(r'[a-z0-9]+', target_format):
+        fail(emit, f"'{args.format}' is not a format. Give a file extension such as mp3 or flac.")
     extra_args = build_ffmpeg_args(args, target_format)
 
     if args.dest:
-        dest_dir = Path(args.dest).resolve()
+        dest_dir = user_path(args.dest)
     else:
         # Default destination: source_path_targetFormat
         if source_path.is_file():
@@ -821,16 +1012,42 @@ def resolve_options(argv=None):
         else:
             dest_dir = source_path.parent / f"{source_path.name}_{target_format}"
 
-    # Converting in place, with --dest pointing at the source itself, is a
-    # legitimate thing to ask for, so only a destination strictly inside the
-    # tree is excluded from the scan.
-    exclude_dir = dest_dir if dest_dir != source_path else None
-    audio_files = find_audio_files(source_path, args.ext, exclude_dir=exclude_dir)
+    # os.path, because the Path methods raise below a folder that cannot be
+    # searched. There the run itself reports what it could not write.
+    if os.path.exists(dest_dir) and not os.path.isdir(dest_dir):
+        fail(emit, f"Destination '{dest_dir}' is a file, not a folder.")
+
+    # Only a destination strictly inside the source tree is excluded from the
+    # scan. Converting in place, or into a folder the source itself sits in,
+    # must still find the sources.
+    inside = dest_dir != source_path and is_within(dest_dir, source_path)
+    ext = normalize_ext(args.ext)
+    unreadable = []
+    # Scanned without the filter: the files it leaves out still decide who
+    # gets which name, so that converting one extension at a time gives every
+    # source the same output as converting them all at once. (Unless files
+    # already in the target format are kept: those claim their names only in a
+    # run that includes them.)
+    scanned = find_audio_files(source_path, exclude_dir=dest_dir if inside else None,
+                               unreadable=unreadable, also=ext)
+    if source_path.is_dir() and str(source_path) in map(str, unreadable):
+        fail(emit, f"Source '{args.source}' cannot be read.")
+    if unreadable:
+        print(f"Warning: {len(unreadable)} folder(s) could not be read and were left out:")
+        for folder in unreadable[:5]:
+            print(f"  - {folder}")
+        if len(unreadable) > 5:
+            print(f"  ... and {len(unreadable) - 5} more.")
+    # An extension that only --ext brought in goes last, so that it cannot take
+    # a name some other source gets when it is left out.
+    scanned.sort(key=lambda f: f.suffix.lower() not in AUDIO_EXTENSIONS)
+    audio_files = [f for f in scanned if not ext or f.suffix.lower() == ext]
 
     if not audio_files:
         if emit:
-            emit('scan', found=0, to_convert=0, already_in_format=0)
-            emit('done', converted=0, failed=0)
+            emit('scan', found=0, to_convert=0, already_in_format=0,
+                 unreadable=len(unreadable))
+            emit('done', converted=0, failed=0, warnings=0)
         print(f"No audio files found in '{args.source}'.")
         sys.exit(0)
 
@@ -846,7 +1063,7 @@ def resolve_options(argv=None):
 
     if emit:
         emit('scan', found=len(audio_files), to_convert=len(to_convert),
-             already_in_format=len(already_in_format))
+             already_in_format=len(already_in_format), unreadable=len(unreadable))
 
     choice = 's'
     if already_in_format:
@@ -889,7 +1106,10 @@ def resolve_options(argv=None):
     keep_files = [f for f in keep_files
                   if not is_same_file(f, dest_dir / relative_dest(source_path, f))]
     keep_plan, convert_plan = plan_destinations(
-        source_path, dest_dir, keep_files, to_convert, target_format)
+        source_path, dest_dir, keep_files,
+        [f for f in scanned if f.suffix.lower() != target_ext], target_format)
+    selected = set(to_convert)
+    convert_plan = [(src, dst) for src, dst in convert_plan if src in selected]
 
     # An existing file may be this tool's own earlier output or somebody's
     # original, and nothing on disk tells the two apart, so replacing one
@@ -919,6 +1139,8 @@ def resolve_options(argv=None):
     else:
         remux_sources = plan_remuxes(convert_plan, target_format, args.workers, emit)
 
+    file_args = plan_pcm_codecs(convert_plan, remux_sources, target_format, args.workers, emit)
+
     if emit:
         # convert and remux are disjoint counts, matching the per-file action
         # in plan_item and file_start: together they sum to the whole batch.
@@ -928,12 +1150,20 @@ def resolve_options(argv=None):
 
     return argparse.Namespace(
         dest_dir=dest_dir, target_format=target_format, extra_args=extra_args,
-        remux_sources=remux_sources,
+        remux_sources=remux_sources, file_args=file_args,
         remux_args=build_ffmpeg_args(args, target_format, stream_copy=True),
         choice=choice, keep_plan=keep_plan, convert_plan=convert_plan,
         dry_run=args.dry_run, overwrite=args.overwrite, workers=args.workers, bitrate=args.bitrate,
         quality=args.quality, sample_rate=args.sample_rate,
         progress=args.progress, emit=emit)
+
+def link_depth(path):
+    """How many symbolic links lead from `path` to a real file."""
+    depth = 0
+    while os.path.islink(path) and depth < 40:
+        path = os.path.join(os.path.dirname(path), os.readlink(path))
+        depth += 1
+    return depth
 
 def keep_existing(options, failures):
     """Copy or move the files already in the target format.
@@ -956,7 +1186,8 @@ def keep_existing(options, failures):
           f"to {options.dest_dir}...")
     failed = []
     count = 0
-    for source_file, dest_file in options.keep_plan:
+    # Links before the files they lead to, which may be about to move away.
+    for source_file, dest_file in sorted(options.keep_plan, key=lambda pair: -link_depth(pair[0])):
         if dest_key(dest_file) in waiting:
             print(f"Not moving {source_file} yet: a file of the same name failed to convert.")
             continue
@@ -1005,15 +1236,17 @@ def execute(options):
         print(f"  ffmpeg options: {' '.join(options.extra_args)}")
         if options.remux_sources:
             print(f"  ffmpeg options (remuxed files): {' '.join(options.remux_args)}")
+        if options.file_args:
+            print(f"  {len(options.file_args)} file(s) keep their full bit depth.")
         print(f"\n{len(options.keep_plan)} file(s) to {verb}, {len(options.convert_plan)} to convert.")
         if emit:
-            emit('done', converted=0, failed=0)
+            emit('done', converted=0, failed=0, warnings=0)
         sys.exit(0)
 
     if not options.convert_plan:
         failures = keep_existing(options, [])
         if emit:
-            emit('done', converted=0, failed=len(failures))
+            emit('done', converted=0, failed=len(failures), warnings=0)
         print("\nNo files left to convert.")
         if failures:
             report_failures(failures, ON_EXISTING_WORDS[options.choice[0]][0])
@@ -1025,6 +1258,9 @@ def execute(options):
         print(f"{len(options.remux_sources)} file(s) already hold audio the "
               f".{options.target_format} container stores natively; "
               "remuxing without re-encoding.")
+    if options.file_args:
+        print(f"{len(options.file_args)} file(s) hold more than 16 bits; "
+              "keeping their full bit depth.")
     if options.bitrate or options.quality is not None or options.sample_rate:
         print(f"ffmpeg options: {' '.join(options.extra_args)}")
 
@@ -1038,25 +1274,45 @@ def execute(options):
     else:
         weights = None
         bar_args = dict(total=len(options.convert_plan), unit='file')
+    if emit:
+        emit('measured', total_seconds=sum(durations) if durations else None)
 
+    warned = []
     success_count, failures = run_conversions(options.convert_plan, options.extra_args,
                                               options.workers, weights, bar_args,
                                               options.remux_sources, options.remux_args,
                                               use_bar=use_bar, emit=emit,
-                                              overwrite=options.overwrite)
+                                              overwrite=options.overwrite,
+                                              file_args=options.file_args, warned=warned)
     not_kept = keep_existing(options, failures)
 
     if emit:
-        emit('done', converted=success_count, failed=len(failures) + len(not_kept))
+        emit('done', converted=success_count, failed=len(failures) + len(not_kept),
+             warnings=len(warned))
     print(f"\nConversion complete! {success_count}/{len(options.convert_plan)} "
           "files successfully converted.")
+    if warned:
+        print(f"\n{len(warned)} file(s) converted with complaints from ffmpeg. "
+              "Often harmless, but audio can be missing: listen before deleting the sources.")
+        for source_file, warning in sorted(warned):
+            print(f"  {source_file}: {failure_reason(warning)}")
     if failures or not_kept:
         report_failures(failures + not_kept, "convert" if not not_kept else
                         f"convert or {ON_EXISTING_WORDS[options.choice[0]][0]}")
 
 def main():
     install_termination_handlers()
-    execute(resolve_options())
+    try:
+        execute(resolve_options())
+    except KeyboardInterrupt:
+        if _emit:
+            _emit('interrupted', dropped=0)
+        raise
+    except Exception as e:
+        # The traceback still goes to stderr; a consumer gets one line it can show.
+        if _emit:
+            _emit('error', message=f"{type(e).__name__}: {e}")
+        raise
 
 if __name__ == "__main__":
     try:

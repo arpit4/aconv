@@ -54,6 +54,17 @@ def make_tone_with_art(path):
         check=True, stdin=subprocess.DEVNULL)
 
 
+def make_tone_with_two_pictures(path):
+    """Write a short mp3 with a JPEG cover and a GIF, which few containers hold."""
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error",
+         "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+         "-f", "lavfi", "-i", "color=c=red:s=64x64:d=1",
+         "-map", "0:a", "-map", "1:v", "-map", "1:v", "-frames:v", "1",
+         "-c:v:0", "mjpeg", "-c:v:1", "gif", "-disposition:v", "attached_pic", str(path)],
+        check=True, stdin=subprocess.DEVNULL)
+
+
 def probe(path, entries):
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", entries, "-of", "csv=p=0", str(path)],
@@ -228,7 +239,7 @@ class StreamCopyDecisionTest(unittest.TestCase):
         aconv.probe_audio_codecs = explode
         self.addCleanup(setattr, aconv, "probe_audio_codecs", original)
 
-        self.assertFalse(aconv.should_stream_copy(Path("song.flac"), "mka"))
+        self.assertFalse(aconv.should_stream_copy(Path("song.flac"), "wma"))
 
     def test_stream_copy_args_copy_the_audio_stream(self):
         args = argparse.Namespace(bitrate=None, quality=None, sample_rate=None)
@@ -337,7 +348,7 @@ class ExecuteTest(TempDirTestCase):
 
     def options(self, **overrides):
         base = dict(dest_dir=self.tmp / "out", target_format="mp3", extra_args=[],
-                    remux_sources=set(), remux_args=[],
+                    remux_sources=set(), remux_args=[], file_args={},
                     choice='s', keep_plan=[], convert_plan=[], dry_run=False, overwrite=False,
                     workers=1, bitrate=None, quality=None, sample_rate=None,
                     progress='bar', emit=None)
@@ -651,6 +662,24 @@ class PartialNameTest(TempDirTestCase):
 
 
 class CopyFileTest(TempDirTestCase):
+    @unittest.skipUnless(os.name == "posix", "needs POSIX permissions")
+    def test_an_interrupt_after_the_rename_leaves_a_readable_copy(self):
+        source, dest = self.tmp / "in.mp3", self.tmp / "out.mp3"
+        source.write_bytes(b"new")
+        source.chmod(0o644)
+
+        def interrupted(*_args, **_kwargs):
+            raise KeyboardInterrupt
+
+        original = shutil.copystat
+        shutil.copystat = interrupted
+        self.addCleanup(setattr, shutil, "copystat", original)
+
+        with self.assertRaises(KeyboardInterrupt):
+            aconv.copy_file(source, dest)
+
+        self.assertEqual(dest.stat().st_mode & 0o777, 0o644)
+
     def test_a_failed_copy_leaves_the_destination_as_it_was(self):
         source, dest = self.tmp / "in.mp3", self.tmp / "out.mp3"
         source.write_bytes(b"new")
@@ -984,6 +1013,323 @@ class OggTagsTest(TempDirTestCase):
         self.assertNotIn("handler_name", tags)
 
 
+def fake_tool(folder, name, body):
+    """A stand-in ffmpeg or ffprobe: a shell script in `folder`."""
+    folder.mkdir(exist_ok=True)
+    script = folder / name
+    script.write_text("#!/bin/sh\n" + body)
+    script.chmod(0o755)
+    return script
+
+
+@unittest.skipUnless(HAS_FFMPEG, "ffmpeg and ffprobe are required")
+class ArgumentChecksTest(TempDirTestCase):
+    """Mistakes that used to surface once per file, or not at all."""
+
+    def setUp(self):
+        super().setUp()
+        (self.tmp / "music").mkdir()
+        make_tone(self.tmp / "music" / "a.wav")
+
+    def refused(self, *cli_args):
+        result = run_aconv(*cli_args, cwd=self.tmp)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse((self.tmp / "music_mp3").exists(), "the run started anyway")
+        return result.stdout
+
+    def test_a_bare_bitrate_is_refused_with_the_likely_meaning(self):
+        self.assertIn("Did you mean 320k?", self.refused("music", "mp3", "--bitrate", "320"))
+
+    def test_a_bitrate_that_is_not_a_number_is_refused(self):
+        self.assertIn("not a bitrate", self.refused("music", "mp3", "--bitrate", "high"))
+
+    def test_bitrates_ffmpeg_understands_are_accepted(self):
+        for value in ("96k", "0.2M", "128000"):
+            with self.subTest(value=value):
+                result = run_aconv("music", "mp3", "--bitrate", value, "--dry-run", cwd=self.tmp)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_bitrates_that_come_to_nothing_are_refused(self):
+        for value in ("0", "0k", "320m"):
+            with self.subTest(value=value):
+                self.assertIn("not a bitrate", self.refused("music", "mp3", "--bitrate", value))
+
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() != 0, "needs POSIX permissions")
+    def test_a_destination_below_a_locked_folder_is_an_ordinary_failure(self):
+        locked = self.tmp / "locked"
+        locked.mkdir()
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o755)
+        self.assertIn("failed to convert", self.refused("music", "mp3", "--dest", "locked/out"))
+
+    def test_a_format_that_is_not_an_extension_is_refused(self):
+        for value in (".", "mp3/x", "mp 3"):
+            with self.subTest(value=value):
+                self.assertIn("is not a format", self.refused("music", value))
+
+    def test_a_destination_that_is_a_file_is_refused_once(self):
+        (self.tmp / "taken").write_bytes(b"x")
+        self.assertIn("is a file, not a folder", self.refused("music", "mp3", "--dest", "taken"))
+
+    def test_an_error_reaches_a_jsonl_consumer(self):
+        result = run_aconv("music", "mp3", "--bitrate", "320", "--progress", "jsonl",
+                           cwd=self.tmp)
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([e["event"] for e in events], ["hello", "error"])
+
+    def test_a_tilde_is_expanded(self):
+        home = self.tmp / "home"
+        home.mkdir()
+        result = subprocess.run(
+            [sys.executable, ACONV, "music", "mp3", "--dest", "~/out", "--dry-run"],
+            cwd=str(self.tmp), env=dict(os.environ, HOME=str(home), USERPROFILE=str(home)),
+            stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(str(home.resolve() / "out" / "a.mp3"), result.stdout)
+
+
+@unittest.skipUnless(HAS_FFMPEG, "ffmpeg and ffprobe are required")
+class ScanTest(TempDirTestCase):
+    def setUp(self):
+        super().setUp()
+        self.source = self.tmp / "music"
+        self.source.mkdir()
+
+    def test_a_destination_that_contains_the_source_still_finds_it(self):
+        make_tone(self.source / "a.wav")
+
+        result = run_aconv("music", "mp3", "--dest", ".", cwd=self.tmp)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.tmp / "a.mp3").is_file())
+
+    def test_metadata_companions_are_not_audio(self):
+        (self.source / "a.wav").touch()
+        (self.source / "._a.wav").touch()
+        self.assertEqual(aconv.find_audio_files(self.source), [self.source / "a.wav"])
+
+    def test_the_scan_is_sorted(self):
+        names = ["a.wav", "b.wav", "c.flac"]
+        for name in names:
+            (self.source / name).touch()
+        original = os.walk
+        os.walk = lambda *a, **k: [(str(self.source), [], list(reversed(names)))]
+        self.addCleanup(setattr, os, "walk", original)
+
+        self.assertEqual([p.name for p in aconv.find_audio_files(self.source)], names)
+
+    def test_an_extension_asked_for_by_name_is_scanned(self):
+        (self.source / "clip.mp4").touch()
+        (self.source / "a.wav").touch()
+
+        self.assertEqual(aconv.find_audio_files(self.source), [self.source / "a.wav"])
+        self.assertEqual(aconv.find_audio_files(self.source, "mp4"), [self.source / "clip.mp4"])
+
+    def test_names_do_not_depend_on_the_extension_filter(self):
+        """song.wav becomes song_wav.mp3 whether or not song.flac is converted too."""
+        make_tone(self.source / "song.flac")
+        make_tone(self.source / "song.wav")
+
+        result = run_aconv("music", "mp3", "--ext", "wav", cwd=self.tmp)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([p.name for p in (self.tmp / "music_mp3").iterdir()], ["song_wav.mp3"])
+
+    def test_an_extension_only_the_filter_brings_in_never_takes_a_name(self):
+        make_tone(self.source / "song.mp4", extra=["-c:a", "aac"])
+        make_tone(self.source / "song.wav")
+
+        for extra in ((), ("--ext", "mp4")):
+            result = run_aconv("music", "mp3", *extra, cwd=self.tmp)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        self.assertEqual(sorted(p.name for p in (self.tmp / "music_mp3").iterdir()),
+                         ["song.mp3", "song_mp4.mp3"])
+
+    def test_links_to_files_that_move_too_are_moved_first(self):
+        (self.source / "a.mp3").write_bytes(b"audio")
+        try:
+            (self.source / "b.mp3").symlink_to("a.mp3")
+            (self.source / "c.mp3").symlink_to("b.mp3")
+        except OSError as exc:
+            self.skipTest(f"symlinks are not available: {exc}")
+
+        result = run_aconv("music", "mp3", "--on-existing", "move", cwd=self.tmp)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in (self.tmp / "music_mp3").iterdir()},
+                         {"a.mp3": b"audio", "b.mp3": b"audio", "c.mp3": b"audio"})
+        self.assertEqual(list(self.source.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() != 0, "needs POSIX permissions")
+    def test_a_folder_that_cannot_be_read_is_reported(self):
+        make_tone(self.source / "a.wav")
+        locked = self.source / "locked"
+        locked.mkdir()
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o755)
+
+        result = run_aconv("music", "mp3", cwd=self.tmp)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("1 folder(s) could not be read", result.stdout)
+        self.assertIn("locked", result.stdout)
+
+    def test_a_moved_link_still_plays(self):
+        (self.tmp / "real").mkdir()
+        (self.tmp / "real" / "a.mp3").write_bytes(b"audio")
+        try:
+            (self.source / "a.mp3").symlink_to(Path("..") / "real" / "a.mp3")
+        except OSError as exc:
+            self.skipTest(f"symlinks are not available: {exc}")
+
+        result = run_aconv("music", "mp3", "--dest", "deep/er/out", "--on-existing", "move",
+                           cwd=self.tmp)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.tmp / "deep" / "er" / "out" / "a.mp3").read_bytes(), b"audio")
+        self.assertFalse((self.source / "a.mp3").is_symlink())
+        self.assertTrue((self.tmp / "real" / "a.mp3").exists())
+
+
+@unittest.skipUnless(HAS_FFMPEG, "ffmpeg and ffprobe are required")
+class FidelityTest(TempDirTestCase):
+    """What ends up inside the output."""
+
+    def codecs(self, path):
+        return probe(path, "stream=codec_name")[1].split()
+
+    def test_pcm_targets_keep_the_depth_of_a_lossless_source(self):
+        source = self.tmp / "music"
+        source.mkdir()
+        make_tone(source / "deep.flac", extra=["-sample_fmt", "s32", "-bits_per_raw_sample", "24"])
+        make_tone(source / "float.wav", extra=["-c:a", "pcm_f32le"])
+        make_tone(source / "plain.flac")
+        make_tone(source / "lossy.mp3")
+
+        for target, expected in (("wav", {"deep": "pcm_s24le", "plain": "pcm_s16le",
+                                          "lossy": "pcm_s16le"}),
+                                 ("aiff", {"deep": "pcm_s24be", "float": "pcm_f32be",
+                                           "plain": "pcm_s16be", "lossy": "pcm_s16be"})):
+            result = run_aconv("music", target, cwd=self.tmp)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for stem, codec in expected.items():
+                with self.subTest(target=target, source=stem):
+                    self.assertEqual(self.codecs(self.tmp / f"music_{target}" / f"{stem}.{target}"),
+                                     [codec])
+
+    def test_matroska_keeps_the_audio_as_it_is(self):
+        make_tone(self.tmp / "a.flac")
+
+        result = run_aconv("a.flac", "mka", cwd=self.tmp)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.codecs(self.tmp / "a_mka" / "a.mka"), ["flac"])
+
+    def test_unstated_depth_is_judged_by_the_sample_format(self):
+        original = aconv.run_ffprobe
+        self.addCleanup(setattr, aconv, "run_ffprobe", original)
+        for raw_bits, expected in (("0", "pcm_s32le"), ("N/A", "pcm_s32le"), ("24", "pcm_s24le")):
+            with self.subTest(raw_bits=raw_bits):
+                aconv.run_ffprobe = lambda args, path: (
+                    f"codec_name=alac\nsample_fmt=s32p\nbits_per_raw_sample={raw_bits}\n")
+                self.assertEqual(aconv.pcm_codec_for(Path("a.m4a"), "wav"), expected)
+
+    def test_a_second_picture_cannot_fail_the_file(self):
+        make_tone_with_two_pictures(self.tmp / "a.mp3")
+
+        for target in ("m4a", "flac"):
+            with self.subTest(target=target):
+                result = run_aconv("a.mp3", target, "--dest", "out", cwd=self.tmp)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("mjpeg", self.codecs(self.tmp / "out" / f"a.{target}"))
+
+    def test_a_file_without_audio_says_so(self):
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+                        "color=c=red:s=64x64:d=1", "-c:v", "mpeg4", str(self.tmp / "mute.mp4")],
+                       check=True, stdin=subprocess.DEVNULL)
+
+        result = run_aconv("mute.mp4", "mp3", cwd=self.tmp)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("There is no audio track in this file.", result.stdout)
+
+    def test_a_film_gives_up_only_its_soundtrack(self):
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64:d=1",
+             "-f", "lavfi", "-i", "sine=duration=1", "-c:v", "mpeg4", "-c:a", "aac",
+             "-shortest", str(self.tmp / "clip.mp4")], check=True, stdin=subprocess.DEVNULL)
+
+        for target in ("m4a", "mp3"):
+            with self.subTest(target=target):
+                result = run_aconv("clip.mp4", target, "--dest", "out", cwd=self.tmp)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(probe(self.tmp / "out" / f"clip.{target}", "stream=codec_type")[1],
+                                 "audio")
+
+    def test_the_first_audio_track_is_the_one_converted(self):
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1",
+             "-f", "lavfi", "-i", "sine=duration=1", "-map", "0:a", "-map", "1:a",
+             "-ac:a:0", "1", "-ac:a:1", "2", "-c:a", "flac", str(self.tmp / "two.mka")],
+            check=True, stdin=subprocess.DEVNULL)
+
+        result = run_aconv("two.mka", "mp3", cwd=self.tmp)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(probe(self.tmp / "two_mp3" / "two.mp3", "stream=channels")[1], "1")
+
+
+@unittest.skipUnless(os.name == "posix", "the stand-in ffmpeg is a shell script")
+class WarningTest(TempDirTestCase):
+    """ffmpeg can exit 0 having skipped damaged audio; that must not pass in silence."""
+
+    def setUp(self):
+        super().setUp()
+        tools = self.tmp / "bin"
+        fake_tool(tools, "ffmpeg",
+                  '[ "$1" = -version ] && exit 0\n'
+                  'while [ $# -gt 0 ]; do [ "$1" = -i ] && src=$2; out=$1; shift; done\n'
+                  'echo converted > "$out"\n'
+                  'case "${src##*/}" in\n'
+                  'bad*) echo "invalid residual" >&2;;\n'
+                  'tag*) echo "Incorrect BOM value: 0x5300" >&2\n'
+                  '      echo "Error reading frame TIT2, skipped" >&2;;\n'
+                  'esac\n')
+        self.env = dict(os.environ, PATH=f"{tools}{os.pathsep}{os.environ['PATH']}")
+        (self.tmp / "music").mkdir()
+        (self.tmp / "music" / "bad.wav").touch()
+        (self.tmp / "music" / "good.wav").touch()
+        (self.tmp / "music" / "tag.wav").touch()
+
+    def run_cli(self, *extra):
+        return subprocess.run([sys.executable, ACONV, "music", "mp3", *extra], cwd=str(self.tmp),
+                              env=self.env, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True)
+
+    def test_the_summary_names_the_file_and_the_run_still_succeeds(self):
+        result = self.run_cli("--progress", "none")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("1 file(s) converted with complaints", result.stdout)
+        summary = result.stdout.split("converted with complaints")[1]
+        self.assertIn("bad.wav: invalid residual", summary)
+        self.assertNotIn("good.wav", summary)
+        self.assertNotIn("tag.wav", summary, "a remark about a tag is not about the audio")
+        self.assertTrue((self.tmp / "music_mp3" / "bad.mp3").exists(), "the output was dropped")
+
+    def test_the_stream_carries_the_warning(self):
+        result = self.run_cli("--progress", "jsonl")
+
+        events = [json.loads(line) for line in result.stdout.splitlines()]
+        done = {Path(e["source"]).name: e for e in events if e["event"] == "file_done"}
+        self.assertEqual(done["bad.wav"].get("warning"), "invalid residual")
+        self.assertNotIn("warning", done["good.wav"])
+        self.assertEqual(events[-1]["warnings"], 1)
+        self.assertIn("measured", [e["event"] for e in events])
+
+
 class CancelControlTest(TempDirTestCase):
     """The registry that lets a stdin-control cancel reach ffmpeg itself.
 
@@ -1078,7 +1424,7 @@ class InterruptTest(TempDirTestCase):
         plan = self._plan(40)
         started = []
 
-        def slow_convert(source_file, dest_file, extra_args=None, overwrite=False):
+        def slow_convert(source_file, dest_file, extra_args=None, overwrite=False, on_warning=None):
             started.append(source_file)
             if len(started) == 1:
                 # Ctrl-C arriving mid-batch, which is the case that matters.
@@ -1147,7 +1493,7 @@ class InterruptTest(TempDirTestCase):
         plan = self._plan(6)
         converted = []
 
-        def fake_convert(source_file, dest_file, extra_args=None, overwrite=False):
+        def fake_convert(source_file, dest_file, extra_args=None, overwrite=False, on_warning=None):
             converted.append(source_file)
             return None
 
@@ -1164,7 +1510,7 @@ class InterruptTest(TempDirTestCase):
     def test_failures_are_counted_but_do_not_stop_the_batch(self):
         plan = self._plan(4)
 
-        def flaky_convert(source_file, dest_file, extra_args=None, overwrite=False):
+        def flaky_convert(source_file, dest_file, extra_args=None, overwrite=False, on_warning=None):
             if source_file.name == "in2.wav":
                 return "synthetic"
             return None
@@ -1317,7 +1663,7 @@ class JsonlProtocolTest(TempDirTestCase):
             done_at = next(i for i, e in enumerate(events)
                            if e["event"] == "file_done" and e["source"] == src)
             self.assertLess(start_at, done_at)
-        self.assertEqual(events[-1], {"event": "done", "converted": 2, "failed": 0})
+        self.assertEqual(events[-1], {"event": "done", "converted": 2, "failed": 0, "warnings": 0})
         self.assertIn("Conversion complete!", result.stderr,
                       "the human summary did not go to stderr")
 
@@ -1335,7 +1681,7 @@ class JsonlProtocolTest(TempDirTestCase):
         self.assertEqual([e["source"] for e in failed], [str(source / "broken.flac")])
         self.assertNotEqual(failed[0]["error"].strip(), "",
                             "file_failed carried no ffmpeg stderr")
-        self.assertEqual(events[-1], {"event": "done", "converted": 1, "failed": 1})
+        self.assertEqual(events[-1], {"event": "done", "converted": 1, "failed": 1, "warnings": 0})
 
     def test_plan_counts_convert_and_remux_disjointly(self):
         # A consumer totals the batch as convert + remux, so a remuxed file
@@ -1418,6 +1764,8 @@ class JsonlProtocolTest(TempDirTestCase):
         self.assertIn("interrupted", kinds)
         self.assertIn("dropped", events[kinds.index("interrupted")])
         self.assertNotIn("done", kinds, "the batch ran to completion despite the cancel")
+        self.assertNotIn("file_failed", kinds, "cancelled files were reported as failures")
+        self.assertEqual(kinds.count("interrupted"), 1)
         # Whatever was mid-flight when the cancel landed must have finished
         # whole or been removed, never left truncated.
         dest = self.tmp / "music_mp3"
