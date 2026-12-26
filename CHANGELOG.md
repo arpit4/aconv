@@ -35,8 +35,8 @@ Closes several ways a run could lose or damage files.
   where they were going.
 - A filesystem error on one conversion is reported as that file's failure
   instead of ending the run with a traceback.
-- The supported minimum is now Python 3.10, up from 3.7, and CI runs 3.10
-  through 3.15. Older versions were never covered by CI and can no longer be.
+- The supported minimum is now Python 3.9, up from 3.7, and CI runs 3.9
+  through 3.15. Older versions were never covered by CI.
 - The jsonl `plan` event has a new `skipped` count. The protocol version is
   unchanged.
 

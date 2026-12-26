@@ -22,6 +22,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # 3.9 is the documented minimum. The current Ubuntu and Apple
+          # silicon images no longer offer it, so it runs on Intel macOS.
+          - os: macos-26-intel
+            python: "3.9"
           # 3.10 is the oldest Python the current Ubuntu image still offers.
           - os: ubuntu-latest
             python: "3.10"
