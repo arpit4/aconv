@@ -4,14 +4,17 @@ import contextlib
 import errno
 import json
 import os
+import queue
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import unicodedata
+import uuid
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 
 __version__ = "0.2.0"
 
@@ -30,6 +33,16 @@ AUDIO_EXTENSIONS = {
 # it with the container's default video codec and fails outright (for example
 # .ogg defaults to theora, which is usually not built in).
 ART_CAPABLE_FORMATS = {'mp3', 'flac', 'm4a', 'm4b', 'mp4'}
+
+# Ogg keeps its tags on the audio stream, where every other container here keeps
+# them on the file, so these sources need their tags mapped across explicitly.
+OGG_EXTENSIONS = {'.ogg', '.oga', '.opus'}
+
+# Outputs are written under a temporary name and renamed once complete. The
+# name does not embed the final one, which could push it past the filesystem's
+# length limit, and the directory scan ignores it.
+PARTIAL_PREFIX = '.aconv-'
+PARTIAL_MARKER = '.partial'
 
 # Codecs each target container stores natively, so a matching source stream can
 # be remuxed with -c:a copy instead of decoded and re-encoded. A lossy codec
@@ -96,15 +109,78 @@ def make_emitter():
 # sweep, a single long encode would run to completion after the cancel.
 _cancel_event = threading.Event()
 _live_processes = set()
-_live_lock = threading.Lock()
+# Reentrant, because the signal handlers take it on the main thread and a
+# second signal can arrive while the first is still being handled.
+_live_lock = threading.RLock()
 
-def cancel_active_conversions():
-    """Terminate the ffmpeg processes in flight and refuse to start new ones."""
-    _cancel_event.set()
+def stop_live_processes(force=False):
     with _live_lock:
         processes = list(_live_processes)
     for process in processes:
-        process.terminate()
+        # One that has just exited must not keep the rest from being reached.
+        with contextlib.suppress(OSError):
+            if force:
+                process.kill()
+            else:
+                process.terminate()
+
+def cancel_active_conversions():
+    """Terminate the ffmpeg and ffprobe processes in flight and start no more."""
+    _cancel_event.set()
+    stop_live_processes()
+
+@contextlib.contextmanager
+def tracked(process):
+    """Keep `process` within reach of cancel_active_conversions() while it runs."""
+    with _live_lock:
+        _live_processes.add(process)
+        # The cancel sweep may have run just before this registration; decide
+        # under the lock the sweep holds, act outside it.
+        already_cancelled = _cancel_event.is_set()
+    try:
+        if already_cancelled:
+            with contextlib.suppress(OSError):
+                process.terminate()
+        yield process
+    finally:
+        with _live_lock:
+            _live_processes.discard(process)
+
+def install_termination_handlers(force_sigint=False):
+    """Give Ctrl-C, SIGTERM and a closed terminal one shared way to stop a run.
+
+    By default the last two kill Python on the spot, leaving its ffmpeg
+    children running with nobody to collect them.
+
+    Only the first signal raises. They often come in pairs (a shutdown sends
+    SIGHUP and SIGTERM together), and a second KeyboardInterrupt would land in
+    the middle of the cleanup the first one started. A repeat kills whatever
+    is still running instead.
+    """
+    stopping = False
+
+    def on_terminate(*_):
+        nonlocal stopping
+        if stopping:
+            stop_live_processes(force=True)
+            return
+        stopping = True
+        cancel_active_conversions()
+        raise KeyboardInterrupt
+
+    # signal.signal is refused outside the main thread; embedders and the
+    # test suite may call in from elsewhere, and they can live without this.
+    with contextlib.suppress(ValueError):
+        signal.signal(signal.SIGTERM, on_terminate)
+        # An ignored signal is the parent asking for the run to survive it:
+        # nohup does that with SIGHUP, a shell's background jobs with SIGINT.
+        if force_sigint or signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
+            signal.signal(signal.SIGINT, on_terminate)
+        if hasattr(signal, 'SIGHUP') and signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+            signal.signal(signal.SIGHUP, on_terminate)
+        # Ctrl-Break on Windows.
+        if hasattr(signal, 'SIGBREAK'):
+            signal.signal(signal.SIGBREAK, on_terminate)
 
 def start_stdin_control():
     """Watch stdin for a cancel request from the controlling process.
@@ -123,20 +199,10 @@ def start_stdin_control():
         cancel_active_conversions()
         _thread.interrupt_main()
 
-    def on_sigterm(*_):
-        cancel_active_conversions()
-        raise KeyboardInterrupt
-
-    # signal.signal is refused outside the main thread; embedders and the
-    # test suite may call resolve_options from elsewhere, and they can live
-    # without the SIGTERM courtesy.
-    with contextlib.suppress(ValueError):
-        signal.signal(signal.SIGTERM, on_sigterm)
-        # A shell starts background jobs with SIGINT ignored, and
-        # interrupt_main() is a silent no-op while SIGINT is SIG_IGN or
-        # SIG_DFL. The cancel channel was explicitly requested, so restore
-        # the raising handler it depends on.
-        signal.signal(signal.SIGINT, signal.default_int_handler)
+    # A shell starts background jobs with SIGINT ignored, and interrupt_main()
+    # is a silent no-op while SIGINT is SIG_IGN or SIG_DFL. The cancel channel
+    # was explicitly requested, so install the handler it depends on anyway.
+    install_termination_handlers(force_sigint=True)
     threading.Thread(target=watch, daemon=True).start()
 
 def prompt(message, default=None):
@@ -177,6 +243,31 @@ def is_within(path, directory):
     except ValueError:
         return False
 
+def partial_path(dest_file):
+    """A fresh temporary name beside `dest_file`.
+
+    Same directory, so the final rename cannot cross a filesystem boundary,
+    and same extension, because ffmpeg picks the container from it.
+    """
+    return dest_file.with_name(
+        f"{PARTIAL_PREFIX}{uuid.uuid4().hex}{PARTIAL_MARKER}{dest_file.suffix}")
+
+def is_partial(path):
+    """True for the leftover of a run that was killed too hard to clean up."""
+    return path.name.startswith(PARTIAL_PREFIX) and path.stem.endswith(PARTIAL_MARKER)
+
+def put_in_place(finished, dest_file, overwrite):
+    """Give the complete file `finished` its final name.
+
+    The plan already left out names that were taken, but on a long batch that
+    was hours ago, so without --overwrite look again before replacing.
+    """
+    if not overwrite and os.path.lexists(dest_file):
+        raise FileExistsError(
+            errno.EEXIST, "A file appeared here during the run and was left alone",
+            str(dest_file))
+    os.replace(finished, dest_file)
+
 def find_audio_files(source_dir, ext_filter=None, exclude_dir=None):
     audio_files = []
     source_path = Path(source_dir)
@@ -199,39 +290,51 @@ def find_audio_files(source_dir, ext_filter=None, exclude_dir=None):
         # tree does not get re-converted on the next run.
         if exclude_dir is not None and is_within(path, exclude_dir):
             continue
+        if is_partial(path):
+            continue
         if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS:
             if ext_filter and path.suffix.lower() != ext_filter:
                 continue
             audio_files.append(path)
     return audio_files
 
-def probe_duration(path):
-    """Length of `path` in seconds, or None if ffprobe cannot determine it."""
-    try:
-        result = subprocess.run(
-            ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-             '-of', 'default=nw=1:nk=1', str(path)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL, timeout=30)
-    except (OSError, subprocess.SubprocessError):
+def run_ffprobe(args, path):
+    """ffprobe's stdout as text, or None if it could not be run to the end."""
+    if _cancel_event.is_set():
         return None
     try:
-        duration = float(result.stdout.decode('utf-8', errors='replace').strip())
+        process = subprocess.Popen(['ffprobe', '-v', 'error', *args, str(path)],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   stdin=subprocess.DEVNULL)
+    except OSError:
+        return None
+    with process, tracked(process):
+        try:
+            stdout, _ = process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            return None
+    if process.returncode != 0:
+        # Failed or cancelled partway, so the output may be incomplete.
+        return None
+    return stdout.decode('utf-8', errors='replace')
+
+def probe_duration(path):
+    """Length of `path` in seconds, or None if ffprobe cannot determine it."""
+    output = run_ffprobe(['-show_entries', 'format=duration',
+                          '-of', 'default=nw=1:nk=1'], path)
+    try:
+        duration = float((output or '').strip())
     except ValueError:
         return None
     return duration if duration > 0 else None
 
 def probe_audio_codecs(path):
     """Codec of every audio stream in `path`, or None if ffprobe cannot say."""
-    try:
-        result = subprocess.run(
-            ['ffprobe', '-v', 'error', '-select_streams', 'a',
-             '-show_entries', 'stream=codec_name', '-of', 'default=nw=1:nk=1', str(path)],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    codecs = tuple(result.stdout.decode('utf-8', errors='replace').split())
+    output = run_ffprobe(['-select_streams', 'a', '-show_entries', 'stream=codec_name',
+                          '-of', 'default=nw=1:nk=1'], path)
+    codecs = tuple((output or '').split())
     return codecs or None
 
 def should_stream_copy(source_file, target_format):
@@ -257,9 +360,10 @@ def plan_remuxes(convert_plan, target_format, workers, emit=None):
     if target_format not in REMUX_CODECS or not shutil.which('ffprobe'):
         return set()
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        tasks = {executor.submit(should_stream_copy, src, target_format): src
-                 for src, _ in convert_plan}
+        tasks = {}
         try:
+            for src, _ in convert_plan:
+                tasks[executor.submit(should_stream_copy, src, target_format)] = src
             return {src for task, src in tasks.items() if task.result()}
         except KeyboardInterrupt:
             # Same reason as run_conversions: the queue would otherwise drain.
@@ -278,8 +382,10 @@ def measure_durations(files, workers, use_bar=True, emit=None):
     if not shutil.which('ffprobe'):
         return None
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        tasks = [executor.submit(probe_duration, f) for f in files]
+        tasks = []
         try:
+            for f in files:
+                tasks.append(executor.submit(probe_duration, f))
             todo = tasks
             if use_bar:
                 # One ffprobe per file is quick, but on a large library the
@@ -302,85 +408,90 @@ def measure_durations(files, workers, use_bar=True, emit=None):
         return None
     return durations
 
-def convert_file(source_file, dest_file, extra_args=None):
-    """Convert one file. Returns None on success, ffmpeg's stderr on failure."""
+def source_tag_args(source_file):
+    """Extra metadata mapping for sources that keep their tags on the stream.
+
+    Only for Ogg: mapping the stream's tags from an m4a or mka as well would
+    put track labels such as "SoundHandler" into the output. The file-level
+    mapping in build_ffmpeg_args() comes first and wins where both have a tag.
+    """
+    if source_file.suffix.lower() in OGG_EXTENSIONS:
+        return ['-map_metadata', '0:s:a:0']
+    return []
+
+def convert_file(source_file, dest_file, extra_args=None, overwrite=False):
+    """Convert one file. Returns None on success, the reason on failure.
+
+    ffmpeg writes to a temporary name that takes the final one only when it is
+    complete. A failed, cancelled or killed conversion therefore never leaves
+    a truncated file that looks finished, and never costs the user whatever
+    already had that name.
+    """
     if _cancel_event.is_set():
         # A worker that picked its file up after a cancel request must not
         # start a fresh encode while the run is unwinding.
         return "cancelled before it started"
-    # Ensure destination directory exists
-    dest_file.parent.mkdir(parents=True, exist_ok=True)
-
-    # Run ffmpeg
-    # -y overwrites without asking
-    # -v error suppresses standard output except errors
-    # -nostdin keeps parallel ffmpeg processes from competing for the terminal
-    cmd = ['ffmpeg', '-y', '-v', 'error', '-nostdin', '-i', str(source_file)]
-    if extra_args:
-        cmd.extend(extra_args)
-    cmd.append(str(dest_file))
-    process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    with _live_lock:
-        _live_processes.add(process)
-        # The cancel sweep may have run between the check above and this
-        # registration; decide under the lock the sweep holds, act outside it.
-        already_cancelled = _cancel_event.is_set()
-    if already_cancelled:
-        process.terminate()
+    partial = partial_path(dest_file)
     try:
-        _, stderr = process.communicate()
+        dest_file.parent.mkdir(parents=True, exist_ok=True)
+        # -v error suppresses standard output except errors
+        # -nostdin keeps parallel ffmpeg processes from competing for the terminal
+        cmd = ['ffmpeg', '-y', '-v', 'error', '-nostdin', '-i', str(source_file)]
+        cmd.extend(extra_args or [])
+        cmd.extend(source_tag_args(source_file))
+        cmd.append(str(partial))
+        process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        with process, tracked(process):
+            _, stderr = process.communicate()
+        if process.returncode == 0:
+            put_in_place(partial, dest_file, overwrite)
+            return None
+    except OSError as e:
+        return str(e)
     finally:
-        with _live_lock:
-            _live_processes.discard(process)
-    if process.returncode == 0:
-        return None
-    # A failed or interrupted ffmpeg still leaves an empty or truncated file
-    # behind. Remove it, otherwise the next run sees a file that is already
-    # in the target format and treats the broken output as finished work.
-    try:
-        dest_file.unlink()
-    except OSError:
-        # Nothing was written, or it is not ours to delete.
-        pass
+        # Already renamed away on success.
+        with contextlib.suppress(OSError):
+            partial.unlink()
     if _cancel_event.is_set():
         return "cancelled"
     return stderr.decode('utf-8', errors='replace').strip()
 
-def move_file(source_file, dest_file):
-    """Move `source_file` onto `dest_file` without a moment where neither exists.
-
-    shutil.move degrades to copy-then-delete across filesystems, so an
-    interrupt mid-move can lose the file: already gone from the source, not
-    yet whole at the destination. Same filesystem gets the atomic rename;
-    across filesystems the copy is staged under a temporary name, synced to
-    disk, renamed into place, and only then is the source removed. Every
-    interruption leaves either the intact source or a complete destination.
-    """
+def copy_file(source_file, dest_file, overwrite=False):
+    """Copy `source_file` onto `dest_file`, which only ever appears complete."""
+    fd, tmp_name = tempfile.mkstemp(dir=dest_file.parent, prefix=PARTIAL_PREFIX,
+                                    suffix=PARTIAL_MARKER + dest_file.suffix)
     try:
-        os.replace(source_file, dest_file)
-        return
-    except OSError as e:
-        if e.errno != errno.EXDEV:
-            raise
-    # Staged in the destination directory, so the final rename cannot itself
-    # cross a filesystem boundary.
-    fd, tmp_name = tempfile.mkstemp(dir=dest_file.parent,
-                                    prefix=f".{dest_file.name}.", suffix=".partial")
-    try:
-        with open(source_file, 'rb') as src, open(fd, 'wb') as tmp:
+        with open(fd, 'wb') as tmp, open(source_file, 'rb') as src:
             shutil.copyfileobj(src, tmp)
             tmp.flush()
             # Force the copy to disk before it can take the final name: a
             # rename can survive a crash that the data it points to did not.
             os.fsync(tmp.fileno())
-        shutil.copystat(source_file, tmp_name)
-        os.replace(tmp_name, dest_file)
+        put_in_place(tmp_name, dest_file, overwrite)
     except BaseException:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(tmp_name)
-        except OSError:
-            pass
         raise
+    # Last, because a locked file's flags would block the rename and cleanup.
+    shutil.copystat(source_file, dest_file)
+
+def move_file(source_file, dest_file, overwrite=False):
+    """Move `source_file` onto `dest_file` without a moment where neither exists.
+
+    shutil.move degrades to copy-then-delete across filesystems, so an
+    interrupt mid-move can lose the file: already gone from the source, not
+    yet whole at the destination. Same filesystem gets the atomic rename;
+    across filesystems the source is removed only after copy_file() has put
+    a complete copy in place. Every interruption leaves either the intact
+    source or a complete destination.
+    """
+    try:
+        put_in_place(source_file, dest_file, overwrite)
+        return
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+    copy_file(source_file, dest_file, overwrite)
     os.unlink(source_file)
 
 def build_ffmpeg_args(args, target_format, stream_copy=False):
@@ -398,6 +509,9 @@ def build_ffmpeg_args(args, target_format, stream_copy=False):
     if target_format == 'mp3':
         # id3v2.3 is far more widely readable than ffmpeg's id3v2.4 default.
         extra.extend(['-id3v2_version', '3'])
+    elif target_format in ('aiff', 'aif', 'aifc'):
+        # Without an ID3 chunk AIFF has room for little beyond the title.
+        extra.extend(['-write_id3v2', '1', '-id3v2_version', '3'])
     if args.bitrate:
         extra.extend(['-b:a', args.bitrate])
     if args.quality is not None:
@@ -411,8 +525,17 @@ def dest_key(path):
 
     Casefolded, because the filesystems this tool runs on are usually
     case-insensitive: SONG.wav and song.flac must not both claim song.mp3.
+    Normalized too, because some of them also treat the composed and the
+    decomposed form of an accented letter as the same name.
     """
-    return str(path).casefold()
+    folded = unicodedata.normalize('NFD', str(path)).casefold()
+    return unicodedata.normalize('NFC', folded)
+
+def is_same_file(path, other):
+    try:
+        return os.path.samefile(path, other)
+    except OSError:
+        return False
 
 def reserve_dest(dest_file, used_dests, hint=''):
     """Claim `dest_file`, adding a suffix while the path is already claimed."""
@@ -477,7 +600,8 @@ def failure_reason(err):
     return joined if len(joined) <= 160 else lines[0]
 
 def run_conversions(convert_plan, extra_args, workers, weights=None, bar_args=None,
-                    remux_sources=frozenset(), remux_args=None, use_bar=True, emit=None):
+                    remux_sources=frozenset(), remux_args=None, use_bar=True, emit=None,
+                    overwrite=False):
     """Convert every (source, destination) pair.
 
     Sources in `remux_sources` run with `remux_args` instead of `extra_args`,
@@ -508,12 +632,25 @@ def run_conversions(convert_plan, extra_args, workers, weights=None, bar_args=No
 
     tqdm = load_tqdm() if use_bar else None
 
+    # Workers report here rather than through as_completed(), which takes the
+    # lock of every future at once: an interrupt landing inside it can leave
+    # some of them held, and the workers then wait on them for ever. Simple,
+    # because queue.Queue has the same weakness in its Python-level locking.
+    results = queue.SimpleQueue()
+
     def convert_one(source_file, dest_file):
+        try:
+            results.put((source_file, run_one(source_file, dest_file), None))
+        except BaseException as e:
+            results.put((source_file, None, e))
+
+    def run_one(source_file, dest_file):
         if emit:
             emit('file_start', source=str(source_file), dest=str(dest_file),
                  action='remux' if source_file in remux_sources else 'convert')
         error = convert_file(source_file, dest_file,
-                             remux_args if source_file in remux_sources else extra_args)
+                             remux_args if source_file in remux_sources else extra_args,
+                             overwrite)
         if emit:
             if error is None:
                 emit('file_done', source=str(source_file), dest=str(dest_file),
@@ -526,28 +663,37 @@ def run_conversions(convert_plan, extra_args, workers, weights=None, bar_args=No
     success_count = 0
     failures = []
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        tasks = {executor.submit(convert_one, src, dst): src for src, dst in convert_plan}
+        tasks = []
         try:
+            for src, dst in convert_plan:
+                tasks.append(executor.submit(convert_one, src, dst))
             with (tqdm(desc="Converting", **bar_args) if use_bar
                   else contextlib.nullcontext()) as pbar:
-                for future in as_completed(tasks):
-                    error = future.result()
+                for _ in convert_plan:
+                    source, error, crash = results.get()
+                    if crash is not None:
+                        raise crash
                     if error is None:
                         success_count += 1
                     else:
-                        source = tasks[future]
                         # Print error without breaking progress bar
                         (tqdm.write if use_bar else print)(
                             f"Failed to convert {source}: {error}")
                         failures.append((source, error))
                     if pbar is not None:
-                        pbar.update(weights[tasks[future]] if weights else 1)
+                        pbar.update(weights[source] if weights else 1)
         except KeyboardInterrupt:
             dropped = sum(1 for future in tasks if future.cancel())
             if emit:
                 emit('interrupted', dropped=dropped)
-            print(f"\nInterrupted. Dropped {dropped} queued file(s), "
-                  "waiting for the conversion(s) already running to stop.")
+            # The terminal may be what just went away.
+            with contextlib.suppress(OSError):
+                print(f"\nInterrupted. Dropped {dropped} queued file(s), "
+                      "waiting for the conversion(s) already running to stop.")
+            raise
+        except BaseException:
+            for future in tasks:
+                future.cancel()
             raise
     return success_count, failures
 
@@ -580,8 +726,13 @@ def resolve_options(argv=None):
                         default=None,
                         help="What to do with files already in the target format, "
                              "without prompting. 'move' removes the originals")
-    parser.add_argument("--skip-existing", dest="skip_existing", action="store_true",
-                        help="Leave outputs that already exist alone instead of re-encoding them")
+    existing_outputs = parser.add_mutually_exclusive_group()
+    existing_outputs.add_argument("--overwrite", action="store_true",
+                                  help="Replace files that already exist at the destination, "
+                                       "which are otherwise left alone")
+    existing_outputs.add_argument("--skip-existing", dest="skip_existing", action="store_true",
+                                  help="Leave files that already exist at the destination alone. "
+                                       "This is the default")
     parser.add_argument("--dry-run", dest="dry_run", action="store_true",
                         help="Print what would happen and exit without writing anything")
     parser.add_argument("--no-input", dest="no_input", action="store_true",
@@ -732,19 +883,34 @@ def resolve_options(argv=None):
     # conversions, so that converting song.wav cannot overwrite a song.mp3 that
     # the user asked to keep.
     keep_files = already_in_format if choice.startswith(('c', 'm')) else []
+    # In place, a kept file is already where it was going. It must not reserve
+    # its name either: that would push song.wav on to a fresh song_wav.mp3 on
+    # every repeat, where the taken song.mp3 should leave it alone.
+    keep_files = [f for f in keep_files
+                  if not is_same_file(f, dest_dir / relative_dest(source_path, f))]
     keep_plan, convert_plan = plan_destinations(
         source_path, dest_dir, keep_files, to_convert, target_format)
 
-    if args.skip_existing:
-        # Applies to the copied and moved files too, so that resuming an
-        # interrupted run does not re-copy, or move an original on top of a
-        # destination that already holds it.
-        planned = len(keep_plan) + len(convert_plan)
-        keep_plan = [(src, dst) for src, dst in keep_plan if not dst.exists()]
-        convert_plan = [(src, dst) for src, dst in convert_plan if not dst.exists()]
-        skipped = planned - len(keep_plan) - len(convert_plan)
-        if skipped:
-            print(f"--skip-existing: leaving {skipped} existing output file(s) alone.")
+    # An existing file may be this tool's own earlier output or somebody's
+    # original, and nothing on disk tells the two apart, so replacing one
+    # takes an explicit flag. Covers the copied and moved files too.
+    existing = [(src, dst) for src, dst in keep_plan + convert_plan if os.path.lexists(dst)]
+    skipped = 0
+    if existing and args.overwrite:
+        print(f"--overwrite: replacing {len(existing)} existing output file(s):")
+    elif existing:
+        skipped = len(existing)
+        taken = {dst for _, dst in existing}
+        keep_plan = [(src, dst) for src, dst in keep_plan if dst not in taken]
+        convert_plan = [(src, dst) for src, dst in convert_plan if dst not in taken]
+        reason = "--skip-existing" if args.skip_existing else "No --overwrite"
+        print(f"{reason}: leaving {skipped} existing output file(s) alone:")
+    # A dry run is where the whole list gets checked.
+    shown = existing if args.dry_run else existing[:5]
+    for src, dst in shown:
+        print(f"  - {dst} (from {src.name})")
+    if len(existing) > len(shown):
+        print(f"  ... and {len(existing) - len(shown)} more.")
 
     # Any quality flag is a request to transform the audio, which -c:a copy
     # would silently ignore; only an unqualified conversion may stream-copy.
@@ -757,7 +923,7 @@ def resolve_options(argv=None):
         # convert and remux are disjoint counts, matching the per-file action
         # in plan_item and file_start: together they sum to the whole batch.
         emit('plan', keep=len(keep_plan), convert=len(convert_plan) - len(remux_sources),
-             remux=len(remux_sources), dest=str(dest_dir),
+             remux=len(remux_sources), skipped=skipped, dest=str(dest_dir),
              on_existing=ON_EXISTING_WORDS[choice[0]][0])
 
     return argparse.Namespace(
@@ -765,13 +931,63 @@ def resolve_options(argv=None):
         remux_sources=remux_sources,
         remux_args=build_ffmpeg_args(args, target_format, stream_copy=True),
         choice=choice, keep_plan=keep_plan, convert_plan=convert_plan,
-        dry_run=args.dry_run, workers=args.workers, bitrate=args.bitrate,
+        dry_run=args.dry_run, overwrite=args.overwrite, workers=args.workers, bitrate=args.bitrate,
         quality=args.quality, sample_rate=args.sample_rate,
         progress=args.progress, emit=emit)
 
+def keep_existing(options, failures):
+    """Copy or move the files already in the target format.
+
+    Returns the failures as (source, reason) pairs, like run_conversions().
+    Runs after the conversions, whose `failures` it is given: a moved file is
+    gone from the next run's plan, so a song.wav that still has to become
+    song_wav.mp3 would then be taken for the song.mp3 already there and never
+    be converted. For the same reason a file stays put while a source that
+    shares its name has failed.
+    """
+    if not options.keep_plan:
+        return []
+    copying = options.choice.startswith('c')
+    waiting = set() if copying else {
+        dest_key(dest_file.with_name(source_file.stem + dest_file.suffix))
+        for source_file, dest_file in options.convert_plan
+        if source_file in {source for source, _ in failures}}
+    print(f"{'Copying' if copying else 'Moving'} {len(options.keep_plan)} files "
+          f"to {options.dest_dir}...")
+    failed = []
+    count = 0
+    for source_file, dest_file in options.keep_plan:
+        if dest_key(dest_file) in waiting:
+            print(f"Not moving {source_file} yet: a file of the same name failed to convert.")
+            continue
+        try:
+            dest_file.parent.mkdir(parents=True, exist_ok=True)
+            (copy_file if copying else move_file)(source_file, dest_file, options.overwrite)
+            count += 1
+        except OSError as e:
+            print(f"Failed to {'copy' if copying else 'move'} {source_file}: {e}")
+            failed.append((source_file, str(e)))
+            if options.emit:
+                options.emit('file_failed', source=str(source_file), dest=str(dest_file),
+                             error=str(e))
+    print("Done.")
+    if options.emit:
+        options.emit('keep_done', count=count)
+    return failed
+
+def report_failures(failures, verb):
+    """List what failed and exit non-zero, so scripts and CI notice."""
+    # The live error messages have scrolled off with the batch, on a big
+    # library hours ago, so repeat the failures as one block at the end,
+    # sorted to read as a checklist rather than replaying completion order.
+    print(f"\n{len(failures)} file(s) failed to {verb}:")
+    for source_file, error in sorted(failures):
+        print(f"  {source_file}: {failure_reason(error)}")
+    sys.exit(1)
+
 def execute(options):
-    """Carry out a plan from resolve_options(): the dry-run report, the copy
-    or move pass, and the conversion run."""
+    """Carry out a plan from resolve_options(): the dry-run report, the
+    conversion run, and the copy or move pass."""
     emit = options.emit
     use_bar = options.progress == 'bar'
     if options.dry_run:
@@ -794,23 +1010,13 @@ def execute(options):
             emit('done', converted=0, failed=0)
         sys.exit(0)
 
-    if options.keep_plan:
-        action_name = "Copying" if options.choice.startswith('c') else "Moving"
-        print(f"{action_name} {len(options.keep_plan)} files to {options.dest_dir}...")
-        for source_file, dest_file in options.keep_plan:
-            dest_file.parent.mkdir(parents=True, exist_ok=True)
-            if options.choice.startswith('c'):
-                shutil.copy2(source_file, dest_file)
-            else:
-                move_file(source_file, dest_file)
-        print("Done.")
-        if emit:
-            emit('keep_done', count=len(options.keep_plan))
-
     if not options.convert_plan:
+        failures = keep_existing(options, [])
         if emit:
-            emit('done', converted=0, failed=0)
+            emit('done', converted=0, failed=len(failures))
         print("\nNo files left to convert.")
+        if failures:
+            report_failures(failures, ON_EXISTING_WORDS[options.choice[0]][0])
         sys.exit(0)
 
     print(f"Found {len(options.convert_plan)} audio files. Converting to .{options.target_format}...")
@@ -836,32 +1042,33 @@ def execute(options):
     success_count, failures = run_conversions(options.convert_plan, options.extra_args,
                                               options.workers, weights, bar_args,
                                               options.remux_sources, options.remux_args,
-                                              use_bar=use_bar, emit=emit)
+                                              use_bar=use_bar, emit=emit,
+                                              overwrite=options.overwrite)
+    not_kept = keep_existing(options, failures)
 
     if emit:
-        emit('done', converted=success_count, failed=len(failures))
+        emit('done', converted=success_count, failed=len(failures) + len(not_kept))
     print(f"\nConversion complete! {success_count}/{len(options.convert_plan)} "
           "files successfully converted.")
-    if failures:
-        # The live error messages have scrolled off with the batch, on a big
-        # library hours ago, so repeat the failures as one block at the end,
-        # sorted to read as a checklist rather than replaying completion order.
-        print(f"\n{len(failures)} file(s) failed to convert:")
-        for source_file, error in sorted(failures):
-            print(f"  {source_file}: {failure_reason(error)}")
-        # Exit non-zero so scripts and CI notice a partially failed batch.
-        sys.exit(1)
+    if failures or not_kept:
+        report_failures(failures + not_kept, "convert" if not not_kept else
+                        f"convert or {ON_EXISTING_WORDS[options.choice[0]][0]}")
 
 def main():
+    install_termination_handlers()
     execute(resolve_options())
 
 if __name__ == "__main__":
-    # Ctrl-Break on Windows would otherwise kill the process outright; route
-    # it into the same KeyboardInterrupt/exit-130 path as Ctrl-C.
-    if hasattr(signal, 'SIGBREAK'):
-        signal.signal(signal.SIGBREAK, signal.default_int_handler)
     try:
         main()
     except KeyboardInterrupt:
-        print("\nCancelled.")
+        with contextlib.suppress(OSError):
+            print("\nCancelled.")
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except OSError:
+                # A closed terminal. Python flushes once more on the way out
+                # and would replace the exit status if that failed as well.
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
         sys.exit(130)

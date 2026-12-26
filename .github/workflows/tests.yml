@@ -22,19 +22,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # 3.10 is the oldest Python the current Ubuntu image still offers.
           - os: ubuntu-latest
-            python: "3.9"
-          - os: ubuntu-latest
-            python: "3.11"
+            python: "3.10"
           - os: ubuntu-latest
             python: "3.13"
+          - os: ubuntu-latest
+            python: "3.15"
           - os: macos-latest
-            python: "3.13"
+            python: "3.15"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
 
@@ -63,4 +64,35 @@ jobs:
       - name: Run GUI tests
         # Headless runners have no display, so the Tk smoke test skips itself;
         # everything below the App layer runs regardless.
+        run: python -m unittest test_aconv_gui -v
+
+  oldest:
+    # 3.9 is the documented minimum, which the current runner images no longer
+    # offer, so it runs in a container. Debian's ffmpeg is several major
+    # versions behind the one Homebrew installs, so this covers an old one too.
+    # There is no display and the user is root, so the Tk tests and those about
+    # file permissions skip themselves here.
+    name: test (container, 3.9)
+    runs-on: ubuntu-latest
+    container: python:3.9-bookworm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install ffmpeg
+        run: |
+          apt-get update
+          apt-get install -y ffmpeg
+          ffmpeg -version | head -1
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Trust the checkout
+        # It belongs to the runner's user, not to root, and git refuses that.
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Run tests
+        run: python -m unittest test_aconv -v
+
+      - name: Run GUI tests
         run: python -m unittest test_aconv_gui -v
